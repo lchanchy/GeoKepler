@@ -4,7 +4,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.act.geomapper.data.geometry.GeometryService
 import com.act.geomapper.domain.models.Predio
-import com.act.geomapper.domain.models.TipoPredio
 import com.act.geomapper.domain.usecase.EliminarPredioUseCase
 import com.act.geomapper.domain.usecase.GuardarPredioUseCase
 import com.act.geomapper.domain.usecase.ObtenerPrediosUseCase
@@ -34,7 +33,7 @@ class PredioViewModel(
     private var cargarJob: kotlinx.coroutines.Job? = null
     private var proyectoIdActual: Long = -1L
 
-    /** Carga TODOS los predios sin importar proyecto — fuente de verdad para el panel Capas. */
+    /** Compatibilidad para vistas globales que necesiten entidades de todos los proyectos. */
     fun cargarTodos() {
         if (proyectoIdActual == 0L && cargarJob?.isActive == true) return
         proyectoIdActual = 0L
@@ -50,6 +49,7 @@ class PredioViewModel(
         if (proyectoId == proyectoIdActual && cargarJob?.isActive == true) return
         proyectoIdActual = proyectoId
         cargarJob?.cancel()
+        _uiState.update { it.copy(predios = emptyList(), cargando = true) }
         cargarJob = viewModelScope.launch {
             obtenerPredios(proyectoId)
                 .catch { e -> _uiState.update { it.copy(error = e.message, cargando = false) } }
@@ -57,23 +57,23 @@ class PredioViewModel(
         }
     }
 
-    fun guardar(
-        proyectoId : Long,
-        nombre     : String,
-        propietario: String = "",
-        geometryWKT: String,
-        tipo       : TipoPredio = TipoPredio.RURAL
-    ) {
-        viewModelScope.launch {
-            runCatching {
-                val geom     = geometryService.wktAGeometria(geometryWKT)
-                val area     = geometryService.calcularAreaHa(geometryWKT)
-                val perimetro = geometryService.calcularPerimetroM(geometryWKT)
-                guardarPredio(Predio(proyectoId = proyectoId, nombre = nombre,
-                    propietario = propietario, geometry = geom,
-                    area = area, perimetro = perimetro, tipo = tipo))
-            }.onFailure { e -> _uiState.update { it.copy(error = e.message) } }
-        }
+    fun observarParaExportar(proyectoId: Long) = obtenerPredios(proyectoId)
+
+    suspend fun guardarCaptura(proyectoId: Long, etiqueta: String, wkt: String, registro: String = "") {
+        val nuevo = Predio(proyectoId = proyectoId, nombre = "", observaciones = registro,
+            geometry = geometryService.wktAGeometria(wkt),
+            area = geometryService.calcularAreaHa(wkt), perimetro = geometryService.calcularPerimetroM(wkt))
+        val nombres = obtenerPredios(proyectoId).first().map { it.nombre }.toSet()
+        var n = 1
+        while ("$etiqueta $n" in nombres) n++
+        guardarPredio(nuevo.copy(nombre = "$etiqueta $n"))
+    }
+
+    suspend fun mover(entidad: Predio, destino: Long) {
+        guardarPredio.mover(entidad.id, entidad.proyectoId, destino)
+        _uiState.update { s -> s.copy(predios = s.predios.filterNot {
+            it.id == entidad.id && it.proyectoId == entidad.proyectoId
+        }, ocultos = s.ocultos - entidad.id) }
     }
 
     fun eliminar(id: Long) {

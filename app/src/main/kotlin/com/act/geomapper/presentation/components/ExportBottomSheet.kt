@@ -70,6 +70,12 @@ fun ExportBottomSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(s.exportarDatos, color = Color(0xFF0D2B4E), fontWeight = FontWeight.ExtraBold, fontSize = 20.sp)
+                        proyecto?.let { p ->
+                            Text("${p.nombre} · #${p.id}", color = AzulExport, fontWeight = FontWeight.Bold)
+                            val counts = predios.filter { it.proyectoId == p.id }.groupingBy { it.tipoCapa }.eachCount()
+                            Text("${s.puntos}: ${counts["Point"] ?: 0} · ${s.lineas}: ${counts["LineString"] ?: 0} · ${s.poligonos}: ${counts["Polygon"] ?: 0}",
+                                color = AzulExport, fontSize = 12.sp)
+                        }
                         Box(
                             modifier = Modifier
                                 .width(100.dp).height(3.dp)
@@ -113,8 +119,17 @@ fun ExportBottomSheet(
                 onCompartir = { compartirArchivo(context, proyecto, predios, ExportFormat.GPX, compartirLabel = s.compartir) }
             )
             FormatoCard(
+                icono = Icons.Default.Layers,
+                nombre = "Shapefile (SHP · ZIP)",
+                descripcion = "ArcGIS Pro · QGIS · WGS 84 · SHP, SHX, DBF, PRJ, CPG",
+                guardarLbl = s.guardar,
+                compartirLbl = s.compartir,
+                onGuardar = { snackMsg = guardarArchivo(context, proyecto, predios, ExportFormat.SHP) },
+                onCompartir = { compartirArchivo(context, proyecto, predios, ExportFormat.SHP, compartirLabel = s.compartir) }
+            )
+            FormatoCard(
                 icono       = Icons.Default.FolderOpen,
-                nombre      = "Shapefile ZIP",
+                nombre      = "Proyecto ZIP",
                 descripcion = s.shpDesc,
                 guardarLbl  = s.guardar,
                 compartirLbl= s.compartir,
@@ -205,8 +220,8 @@ private fun guardarArchivo(
 ): String {
     if (proyecto == null || predios.isEmpty()) return "Sin entidades para exportar."
     return runCatching {
-        val ext  = if (zip) "zip" else formato.name.lowercase()
-        val name = "${proyecto.nombre.replace(" ", "_")}_${sdf.format(Date())}.$ext"
+        val ext  = if (zip || formato == ExportFormat.SHP) "zip" else formato.name.lowercase()
+        val name = "${com.act.geomapper.data.export.LayerCodec.safeName(proyecto.nombre)}_${UUID.randomUUID()}.$ext"
         // ponytail: guardar en carpeta privada de la app (no requiere permisos)
         val dir  = File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "GeoKepler")
             .also { it.mkdirs() }
@@ -215,10 +230,10 @@ private fun guardarArchivo(
         val uri  = if (zip) service.exportarZip(proyecto, predios)
                    else service.exportar(proyecto, predios, formato)
         // Copiar del caché al destino
-        context.contentResolver.openInputStream(uri)?.use { input ->
+        requireNotNull(context.contentResolver.openInputStream(uri)) { "No se pudo leer el archivo exportado." }.use { input ->
             file.outputStream().use { output -> input.copyTo(output) }
         }
-        "Guardado: GeoKepler/$name"
+        "Guardado en la carpeta privada de la app: ${file.absolutePath}"
     }.getOrElse { e -> "Error: ${e.message}" }
 }
 
@@ -230,13 +245,22 @@ private fun compartirArchivo(
     zip     : Boolean = false,
     compartirLabel: String = "Compartir vía"
 ) {
-    if (proyecto == null) return
+    if (proyecto == null) {
+        android.widget.Toast.makeText(context, "Selecciona un proyecto para compartir.", android.widget.Toast.LENGTH_LONG).show()
+        return
+    }
     runCatching {
         val service = ExportService(context)
         val uri     = if (zip) service.exportarZip(proyecto, predios)
                       else service.exportar(proyecto, predios, formato)
         val intent  = Intent(Intent.ACTION_SEND).apply {
-            type    = "application/*"
+            type = if (zip) "application/zip" else when (formato) {
+                ExportFormat.GEOJSON -> "application/geo+json"
+                ExportFormat.KML -> "application/vnd.google-earth.kml+xml"
+                ExportFormat.GPX -> "application/gpx+xml"
+                ExportFormat.SHP -> "application/zip"
+            }
+            clipData = android.content.ClipData.newRawUri("Archivo exportado", uri)
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, "GeoKepler — ${proyecto.nombre}")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -244,5 +268,7 @@ private fun compartirArchivo(
         context.startActivity(Intent.createChooser(intent, compartirLabel).also {
             it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         })
+    }.onFailure { error ->
+        android.widget.Toast.makeText(context, "No se pudo compartir: ${error.message}", android.widget.Toast.LENGTH_LONG).show()
     }
 }

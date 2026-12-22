@@ -28,6 +28,7 @@ import org.locationtech.jts.io.WKTWriter
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LayersBottomSheet(
+    proyectoNombre: String?,
     predios             : List<Predio>,
     ocultos             : Set<Long>,
     areaUnit            : com.act.geomapper.data.settings.AreaUnit = com.act.geomapper.data.settings.AreaUnit.HECTARES,
@@ -37,17 +38,17 @@ fun LayersBottomSheet(
     onRenombrar         : (Long, String) -> Unit,
     onCentrarEn         : (String) -> Unit,
     onEditarGeometria   : (Predio) -> Unit,
+    onMover: (Predio) -> Unit,
     onExportarEntidad      : (Predio) -> Unit              = {},
     onParcelar             : (Predio) -> Unit              = {},
     onEliminarTodos        : () -> Unit                    = {},
     onToggleTodosVisibles  : () -> Unit                    = {},
     onEditarAtributos      : (Long, String, String) -> Unit = { _, _, _ -> },
-    onNavegar              : (Double, Double) -> Unit       = { _, _ -> },
-    geoPdfData             : GeoPdfData?                    = null,
-    geoPdfVisible          : Boolean                        = true,
-    onToggleGeoPdfVisible  : () -> Unit                    = {},
-    onZoomGeoPdf           : () -> Unit                    = {},
-    onEliminarGeoPdf       : () -> Unit                    = {},
+    onNavegar : (Predio) -> Unit = {},
+    rasters: List<GeoPdfData> = emptyList(),
+    onToggleGeoPdfVisible  : (GeoPdfData) -> Unit                    = {},
+    onZoomGeoPdf           : (GeoPdfData) -> Unit                    = {},
+    onEliminarGeoPdf       : (GeoPdfData) -> Unit                    = {},
     descargasOffline           : List<DescargaOffline>      = emptyList(),
     onEliminarDescarga         : (Long) -> Unit             = {},
     onToggleDescargaVisible    : (Long) -> Unit             = {},
@@ -118,12 +119,17 @@ fun LayersBottomSheet(
                 }
             }
 
-            val puntos    = predios.filter { it.geometry.geometryType == "Point" }
-            val lineas    = predios.filter { it.geometry.geometryType == "LineString" }
-            val poligonos = predios.filter { it.geometry.geometryType !in listOf("Point", "LineString") }
+            proyectoNombre?.let {
+                Text(it, color = Color(0xFF81C784), fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(bottom = 8.dp))
+            }
+            val capas = predios.groupBy { it.tipoCapa }
+            val puntos = capas["Point"].orEmpty()
+            val lineas = capas["LineString"].orEmpty()
+            val poligonos = capas["Polygon"].orEmpty()
 
             val s = com.act.geomapper.ui.theme.LocalStrings.current
-            if (predios.isEmpty() && geoPdfData == null && descargasOffline.isEmpty()) {
+            if (predios.isEmpty() && rasters.isEmpty() && descargasOffline.isEmpty()) {
                 Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
                     Text(s.sinEntidades, color = Color.White.copy(0.4f), fontSize = 13.sp)
                 }
@@ -135,20 +141,21 @@ fun LayersBottomSheet(
 
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     // ── Sección de capas raster (GeoPDF / offline) ───────────
-                    if (geoPdfData != null || descargasOffline.isNotEmpty()) {
+                    if (rasters.isNotEmpty() || descargasOffline.isNotEmpty()) {
                         item {
                             SeccionHeader(
                                 icon      = Icons.Default.Map,
                                 titulo    = s.rasteres,
-                                count     = (if (geoPdfData != null) 1 else 0) + descargasOffline.size,
+                                count     = rasters.size + descargasOffline.size,
                                 color     = Color(0xFFCE93D8),
                                 expandido = rasteresExpandidos,
                                 onToggle  = { rasteresExpandidos = !rasteresExpandidos }
                             )
                         }
                         if (rasteresExpandidos) {
-                            if (geoPdfData != null) {
-                                item { RasterRow(geoPdfData, geoPdfVisible, onToggleGeoPdfVisible, onZoomGeoPdf, onEliminarGeoPdf) }
+                            items(rasters, key = { "raster-${System.identityHashCode(it.bitmap)}" }) { raster ->
+                                RasterRow(raster, raster.visible, { onToggleGeoPdfVisible(raster) },
+                                    { onZoomGeoPdf(raster) }, { onEliminarGeoPdf(raster) })
                             }
                             items(descargasOffline, key = { it.id }) { d ->
                                 RasterOfflineRow(
@@ -186,12 +193,10 @@ fun LayersBottomSheet(
                                     onEditarAtributos   = onEditarAtributos,
                                     onCentrarEn         = onCentrarEn,
                                     onEditarGeometria   = { onEditarGeometria(p); onDismiss() },
+                                    onMover             = { onMover(p) },
                                     onExportarEntidad   = { onExportarEntidad(p) },
-                                    onNavegar           = {
-                                        val c = p.geometry.coordinate
-                                        onNavegar(c.y, c.x)
-                                        onDismiss()
-                                    },
+                                    onNavegar = { onNavegar(p); onDismiss() },
+
                                     areaUnit            = areaUnit,
                                     distanceUnit        = distanceUnit
                                 )
@@ -219,7 +224,9 @@ fun LayersBottomSheet(
                                     onEditarAtributos   = onEditarAtributos,
                                     onCentrarEn         = onCentrarEn,
                                     onEditarGeometria   = { onEditarGeometria(p); onDismiss() },
+                                    onMover             = { onMover(p) },
                                     onExportarEntidad   = { onExportarEntidad(p) },
+                                    onNavegar = { onNavegar(p); onDismiss() },
                                     areaUnit            = areaUnit,
                                     distanceUnit        = distanceUnit
                                 )
@@ -247,7 +254,9 @@ fun LayersBottomSheet(
                                     onEditarAtributos   = onEditarAtributos,
                                     onCentrarEn         = onCentrarEn,
                                     onEditarGeometria   = { onEditarGeometria(p); onDismiss() },
+                                    onMover             = { onMover(p) },
                                     onExportarEntidad   = { onExportarEntidad(p) },
+                                    onNavegar = { onNavegar(p); onDismiss() },
                                     onParcelar          = { onParcelar(p) },
                                     areaUnit            = areaUnit,
                                     distanceUnit        = distanceUnit
@@ -307,6 +316,7 @@ private fun EntidadRow(
     onEditarAtributos   : (Long, String, String) -> Unit,
     onCentrarEn         : (String) -> Unit,
     onEditarGeometria   : () -> Unit,
+    onMover: () -> Unit,
     onExportarEntidad   : () -> Unit        = {},
     onParcelar          : (() -> Unit)?     = null,
     onNavegar           : (() -> Unit)?     = null,
@@ -407,29 +417,45 @@ private fun EntidadRow(
                         Icon(Icons.Default.Edit, null, tint = Color(0xFF90CAF9), modifier = Modifier.size(16.dp))
                     }
                     // 🗺 Editar geometría
-                    IconButton(onClick = onEditarGeometria, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Default.EditLocation, null, tint = Color(0xFFFF9800), modifier = Modifier.size(16.dp))
+                    if (predio.geometry !is org.locationtech.jts.geom.GeometryCollection &&
+                        (predio.geometry as? org.locationtech.jts.geom.Polygon)?.numInteriorRing.let { it == null || it == 0 }) {
+                        IconButton(onClick = onEditarGeometria, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Default.EditLocation, null, tint = Color(0xFFFF9800), modifier = Modifier.size(16.dp))
+                        }
                     }
                     // ⬆ Exportar entidad individual
                     IconButton(onClick = onExportarEntidad, modifier = Modifier.size(32.dp)) {
                         Icon(Icons.Default.Share, null, tint = Color(0xFF1565C0), modifier = Modifier.size(16.dp))
                     }
                     // ⬡ Parcelar (solo polígonos)
-                    if (onParcelar != null) {
+                    if (onParcelar != null && predio.geometry is org.locationtech.jts.geom.Polygon) {
                         IconButton(onClick = onParcelar, modifier = Modifier.size(32.dp)) {
                             Icon(Icons.Default.GridOn, null, tint = Color(0xFF00838F), modifier = Modifier.size(16.dp))
                         }
                     }
-                    // 🧭 Ir a (solo puntos)
-                    if (onNavegar != null) {
+                    // 🧭 Replantear
+                    if (onNavegar != null && !predio.geometry.isEmpty) {
                         IconButton(onClick = onNavegar, modifier = Modifier.size(32.dp)) {
-                            Icon(Icons.Default.Navigation, null, tint = Color(0xFF2196F3), modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Navigation, "Replantear", tint = Color(0xFF2196F3), modifier = Modifier.size(16.dp))
                         }
                     }
                     // 🗑 Eliminar
                     IconButton(onClick = { confirmarBorrar = true }, modifier = Modifier.size(32.dp)) {
                         Icon(Icons.Default.Delete, null, tint = Color(0xFFEF5350), modifier = Modifier.size(16.dp))
                     }
+                }
+            }
+
+            if (!editandoNombre && !confirmarBorrar) {
+                if (predio.observaciones.isNotBlank()) {
+                    var ver by remember(predio.id) { mutableStateOf(false) }
+                    TextButton(onClick={ ver = !ver }) { Text(if(ver) "Ocultar registro" else "Ver registro de campo") }
+                    if (ver) Text(predio.observaciones, color=Color.White, fontSize=12.sp)
+                }
+                TextButton(onClick = onMover, modifier = Modifier.align(Alignment.End)) {
+                    Icon(Icons.Default.FolderOpen, null, tint = Color(0xFF90CAF9), modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Mover a otro proyecto", color = Color(0xFF90CAF9), fontSize = 12.sp)
                 }
             }
 

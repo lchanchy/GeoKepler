@@ -15,5 +15,12 @@ data class GnssFix(
     val errorAltM: Double = 0.0,  // GST sigma altitud (m)
     val velocidadMs: Float = 0f,  // RMC velocidad (m/s)
     val rumbo: Float = 0f,        // RMC rumbo (°)
+    val edadCorreccion: Double? = null,
+    val separacionGeoidal: Double? = null,
+    val tieneAltura: Boolean = false,
+    val gga: String = "",
+    val recibido: Long = android.os.SystemClock.elapsedRealtime(),
     val timestamp: Long = System.currentTimeMillis()
 )
+
+fun GnssFix.vigente() = android.os.SystemClock.elapsedRealtime() - recibido in 0L..3000L

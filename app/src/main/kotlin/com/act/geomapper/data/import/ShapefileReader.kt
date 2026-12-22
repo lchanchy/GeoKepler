@@ -1,5 +1,9 @@
 package com.act.geomapper.data.import
 
+import java.nio.ByteBuffer
+import java.nio.ByteOrder.*
+import java.nio.charset.Charset
+import org.locationtech.jts.geom.*
 import kotlin.math.atan
 import kotlin.math.cos
 import kotlin.math.exp
@@ -28,32 +32,89 @@ object ShapefileReader {
         val k0: Double, val fe: Double, val fn: Double
     )
 
-    fun leer(shp: ByteArray, prj: String?, dbf: ByteArray?): List<EntidadImportada> {
-        val proj = parsearPrj(prj)
-        val nombres = dbf?.let { parsearDbfNombres(it) } ?: emptyList()
-        val geometrias = parsearShp(shp)
+    private val factory = GeometryFactory()
 
-        return geometrias.mapIndexedNotNull { i, geom ->
-            val ptsLL = geom.puntos.map { (x, y) -> aLatLon(x, y, proj) }
-            val wkt = when (geom.tipo) {
-                Tipo.POINT   -> ptsLL.firstOrNull()?.let { "POINT(${it.first} ${it.second})" }
-                Tipo.LINE    -> if (ptsLL.size >= 2) "LINESTRING(${ptsLL.joinToString(", ") { "${it.first} ${it.second}" }})" else null
-                Tipo.POLYGON -> {
-                    if (ptsLL.size >= 3) {
-                        val cerrado = if (ptsLL.first() != ptsLL.last()) ptsLL + ptsLL.first() else ptsLL
-                        "POLYGON((${cerrado.joinToString(", ") { "${it.first} ${it.second}" }}))"
-                    } else null
+    fun leer(shp: ByteArray, prj: String?, dbf: ByteArray?, cpg: String? = null): List<EntidadImportada> {
+        val proj = parsearPrj(prj?.replace(Regex("""\s*([,\[\]])\s*"""), "$1"))
+        val rows = dbf?.let { attributes(it, cpg) }
+        val input = ByteBuffer.wrap(shp)
+        require(shp.size >= 100 && input.int == 9994 && input.getInt(24) * 2L == shp.size.toLong()) { "SHP incompleto o inválido" }
+        input.position(100)
+        val result = mutableListOf<EntidadImportada>()
+        var index = 0
+        while (input.hasRemaining()) {
+            input.int
+            val words = input.int
+            require(words in 2..input.remaining()/2) { "Registro SHP incompleto" }
+            val record = input.slice().order(LITTLE_ENDIAN)
+            record.limit(words * 2)
+            input.position(input.position() + words * 2)
+            val row = if (rows == null) emptyMap() else rows[index]
+            index++
+            if (row == null) continue
+            val type = record.int
+            if (type == 0) continue
+            fun point(): Coordinate {
+                val (x, y) = aLatLon(record.double, record.double, proj)
+                require(x in -180.0..180.0 && y in -90.0..90.0) { "Coordenadas fuera de rango. Incluye el .prj correcto en el ZIP." }
+                return Coordinate(x, y)
+            }
+            val g = when (type) {
+                1, 11, 21 -> factory.createPoint(point())
+                8, 18, 28 -> {
+                    record.position(36)
+                    val n = record.int
+                    require(n in 1..record.remaining()/16)
+                    factory.createMultiPointFromCoords(Array(n) { point() })
                 }
-            } ?: return@mapIndexedNotNull null
-            val nombre = nombres.getOrNull(i)?.takeIf { it.isNotBlank() } ?: "Entidad ${i + 1}"
-            EntidadImportada(nombre = nombre, wkt = wkt, propiedades = mapOf("fuente" to "Shapefile"))
+                3,13,23,5,15,25 -> {
+                    record.position(36)
+                    val count = record.int
+                    val n = record.int
+                    require(count in 1..n && 4L*count + 16L*n <= record.remaining())
+                    val offsets = List(count) { record.int } + n
+                    require(offsets.first() == 0)
+                    val parts = offsets.zipWithNext { a,b ->
+                        require(a < b && b <= n)
+                        Array(b-a) { point() }
+                    }
+                    if (type % 10 == 5) polygons(parts)
+                    else factory.buildGeometry(parts.map { factory.createLineString(it) })
+                }
+                else -> throw ShapefileUnsupportedException("Tipo SHP no soportado: $type")
+            }
+            require(g.isValid && !g.isEmpty) { "Geometría inválida en registro SHP $index" }
+            val name = row["nombre"] ?: row["name"] ?: row["nom"] ?: row["usos"] ?: row["descripci"] ?: row["descripcion"]
+            result.add(EntidadImportada(name?.ifBlank { null } ?: "Entidad ${result.size + 1}", g.toText(), row + mapOf(
+                "propietario" to (row["propiet"] ?: row["propietari"] ?: ""),
+                "observaciones" to (row["observ"] ?: row["observacio"] ?: ""), "fuente" to "Shapefile")))
         }
+        require(rows == null || index == rows.size) { "SHP y DBF tienen diferentes cantidades de registros" }
+        return result
+    }
+
+    // Contención en lugar del orden de los anillos: también admite islas dentro de huecos.
+    private fun polygons(parts: List<Array<Coordinate>>): Geometry {
+        val rings = parts.map { factory.createPolygon(it) }.sortedByDescending { it.area }
+        val parents = IntArray(rings.size) { -1 }
+        val depths = IntArray(rings.size)
+        rings.forEachIndexed { i, ring ->
+            val parent = (i-1 downTo 0).firstOrNull { rings[it].covers(ring) }
+            if (parent != null) {
+                parents[i] = parent
+                depths[i] = depths[parent] + 1
+            }
+        }
+        return factory.buildGeometry(rings.indices.filter { depths[it] % 2 == 0 }.map { i ->
+            val holes = rings.indices.filter { parents[it] == i }.map { rings[it].exteriorRing }
+            factory.createPolygon(rings[i].exteriorRing, holes.toTypedArray())
+        })
     }
 
     // ── .prj ──────────────────────────────────────────────────────────────────
 
     private fun parsearPrj(prj: String?): Proyeccion {
-        if (prj.isNullOrBlank() || !prj.contains("PROJCS")) {
+        if (prj.isNullOrBlank() || !prj.contains("PROJCS", true) && !prj.contains("PROJCRS", true)) {
             // Sin proyección → se asume geográfico (lat/lon en grados)
             return Proyeccion(true, false, false, 6378137.0, 1.0 / 298.257223563, 0.0, 0.0, 1.0, 0.0, 0.0)
         }
@@ -64,6 +125,7 @@ object ShapefileReader {
         val inv = sph?.groupValues?.get(2)?.toDoubleOrNull() ?: 298.257222101
         val f   = if (inv != 0.0) 1.0 / inv else 0.0
 
+        require(!prj.contains("PROJCRS", true)) { "Utiliza un .prj ESRI WKT1 o reproyecta a WGS84" }
         val esTm  = prj.contains("Transverse_Mercator", ignoreCase = true)
         val esWeb = prj.contains("Mercator_Auxiliary_Sphere", ignoreCase = true) ||
                     prj.contains("Popular_Visualisation_Pseudo_Mercator", ignoreCase = true)
@@ -76,7 +138,7 @@ object ShapefileReader {
             geografico = false, tm = esTm, webMercator = esWeb,
             a = a, f = f,
             lat0 = param("Latitude_Of_Origin") ?: 0.0,
-            lon0 = param("Central_Meridian") ?: 0.0,
+            lon0 = param("Central_Meridian") ?: if (esTm) error("Meridiano central ausente en .prj") else 0.0,
             k0   = param("Scale_Factor") ?: 1.0,
             fe   = param("False_Easting") ?: 0.0,
             fn   = param("False_Northing") ?: 0.0
@@ -137,97 +199,32 @@ object ShapefileReader {
         return Math.toDegrees(lon) to Math.toDegrees(lat)
     }
 
-    // ── .shp ──────────────────────────────────────────────────────────────────
-
-    private enum class Tipo { POINT, LINE, POLYGON }
-    private data class Geom(val tipo: Tipo, val puntos: List<Pair<Double, Double>>)
-
-    private fun leInt(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8) or
-        ((b[off + 2].toInt() and 0xFF) shl 16) or ((b[off + 3].toInt() and 0xFF) shl 24)
-
-    private fun beInt(b: ByteArray, off: Int): Int =
-        ((b[off].toInt() and 0xFF) shl 24) or ((b[off + 1].toInt() and 0xFF) shl 16) or
-        ((b[off + 2].toInt() and 0xFF) shl 8) or (b[off + 3].toInt() and 0xFF)
-
-    private fun leDouble(b: ByteArray, off: Int): Double {
-        var bits = 0L
-        for (i in 7 downTo 0) bits = (bits shl 8) or (b[off + i].toLong() and 0xFF)
-        return Double.fromBits(bits)
-    }
-
-    private fun parsearShp(data: ByteArray): List<Geom> {
-        if (data.size < 100 || beInt(data, 0) != 9994) {
-            throw ShapefileUnsupportedException("El .shp dentro del ZIP no es válido")
+    private fun attributes(data: ByteArray, cpg: String?): List<Map<String,String>?> {
+        val code = cpg?.trim()?.removePrefix("\uFEFF")
+        val charset = when (code) {
+            null, "" -> Charset.forName("windows-1252")
+            "65001" -> Charsets.UTF_8
+            else -> Charset.forName(if (code.all { it.isDigit() }) "CP$code" else code)
         }
-        val geoms = mutableListOf<Geom>()
-        var pos = 100
-        while (pos + 8 <= data.size) {
-            val clen = beInt(data, pos + 4) // longitud del contenido en words de 16 bits
-            val contentOff = pos + 8
-            val contentLen = clen * 2
-            if (contentOff + contentLen > data.size || contentLen < 4) break
-            val shpType = leInt(data, contentOff)
-            runCatching {
-                when (shpType) {
-                    1, 11, 21 -> { // Point (+Z/M)
-                        val x = leDouble(data, contentOff + 4)
-                        val y = leDouble(data, contentOff + 12)
-                        geoms.add(Geom(Tipo.POINT, listOf(x to y)))
-                    }
-                    3, 13, 23, 5, 15, 25 -> { // PolyLine / Polygon (+Z/M)
-                        val numParts  = leInt(data, contentOff + 36)
-                        val numPoints = leInt(data, contentOff + 40)
-                        val partsOff  = contentOff + 44
-                        val ptsOff    = partsOff + numParts * 4
-                        val primeraParteInicio = leInt(data, partsOff)
-                        val primeraParteFin = if (numParts > 1) leInt(data, partsOff + 4) else numPoints
-                        val ring = ArrayList<Pair<Double, Double>>(primeraParteFin - primeraParteInicio)
-                        for (idx in primeraParteInicio until primeraParteFin) {
-                            val o = ptsOff + idx * 16
-                            ring.add(leDouble(data, o) to leDouble(data, o + 8))
-                        }
-                        val tipo = if (shpType in intArrayOf(5, 15, 25)) Tipo.POLYGON else Tipo.LINE
-                        geoms.add(Geom(tipo, ring))
-                    }
-                    // 0 = Null, otros multipunto no soportados → se ignoran silenciosamente
-                }
+        val buf = ByteBuffer.wrap(data).order(LITTLE_ENDIAN)
+        val count = buf.getInt(4)
+        val start = buf.getShort(8).toInt() and 65535
+        val width = buf.getShort(10).toInt() and 65535
+        require(width > 0 && count >= 0 && start + count.toLong()*width <= data.size) { "DBF incompleto" }
+        val fields = mutableListOf<Pair<String,Int>>()
+        for (i in 32 until start-1 step 32) {
+            if (data[i].toInt() == 13) break
+            val key = String(data,i,11,charset).substringBefore('\u0000').trim().lowercase()
+            fields.add(key to (data[i+16].toInt() and 255))
+        }
+        require(fields.sumOf { it.second } < width)
+        return List(count) { n ->
+            var offset = start + n*width
+            if (data[offset++].toInt() == 42) null else fields.associate { (key,length) ->
+                val value = String(data,offset,length,charset).trim()
+                offset += length
+                key to value
             }
-            pos = contentOff + contentLen
         }
-        if (geoms.isEmpty()) throw ShapefileUnsupportedException("El shapefile no contiene geometrías soportadas (puntos/líneas/polígonos)")
-        return geoms
-    }
-
-    // ── .dbf (nombres) ──────────────────────────────────────────────────────────
-
-    private fun parsearDbfNombres(data: ByteArray): List<String> {
-        if (data.size < 32) return emptyList()
-        val numRecords = leInt(data, 4)
-        val headerSize = (data[8].toInt() and 0xFF) or ((data[9].toInt() and 0xFF) shl 8)
-        val recordSize = (data[10].toInt() and 0xFF) or ((data[11].toInt() and 0xFF) shl 8)
-
-        data class Campo(val nombre: String, val tipo: Char, val offset: Int, val largo: Int)
-        val campos = mutableListOf<Campo>()
-        var pos = 32; var off = 1
-        while (pos < data.size && data[pos] != 0x0D.toByte()) {
-            val nombre = String(data, pos, 11, Charsets.ISO_8859_1).substringBefore('\u0000').trim()
-            val tipo   = (data[pos + 11].toInt() and 0xFF).toChar()
-            val largo  = data[pos + 16].toInt() and 0xFF
-            campos.add(Campo(nombre, tipo, off, largo))
-            off += largo; pos += 32
-        }
-
-        val preferido = campos.firstOrNull { it.nombre.lowercase() in listOf("usos", "nombre", "name", "nom", "descripci", "descripcion") }
-            ?: campos.firstOrNull { it.tipo == 'C' }
-            ?: return emptyList()
-
-        val nombres = ArrayList<String>(numRecords)
-        for (i in 0 until numRecords) {
-            val recStart = headerSize + i * recordSize
-            if (recStart + preferido.offset + preferido.largo > data.size) break
-            nombres.add(String(data, recStart + preferido.offset, preferido.largo, Charsets.ISO_8859_1).trim())
-        }
-        return nombres
     }
 }

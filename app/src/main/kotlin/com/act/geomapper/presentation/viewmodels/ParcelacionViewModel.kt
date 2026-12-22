@@ -5,15 +5,10 @@ import androidx.lifecycle.viewModelScope
 import com.act.geomapper.data.geometry.GeometryService
 import com.act.geomapper.data.geometry.SegmentoInfo
 import com.act.geomapper.domain.models.Predio
-import com.act.geomapper.domain.usecase.EliminarPredioUseCase
 import com.act.geomapper.domain.usecase.GuardarPredioUseCase
-import kotlin.math.atan2
+import org.locationtech.jts.geom.Coordinate
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import org.locationtech.jts.geom.GeometryFactory
-import org.locationtech.jts.geom.PrecisionModel
-import org.locationtech.jts.io.WKTReader
-import org.locationtech.jts.io.WKTWriter
 
 enum class ModoParcelacion { IDLE, CORTE, VIA, VIA_LINEA, SUBDIVISION, SUBDIVISION_LINEA }
 
@@ -39,35 +34,45 @@ data class ParcelacionState(
     val modo                  : ModoParcelacion            = ModoParcelacion.IDLE,
     val procesando            : Boolean                    = false,
     val error                 : String?                    = null,
-    val idOriginalParaEliminar: Long?                      = null  // id DB del predio base original (antes de cortes sucesivos)
 )
 
 class ParcelacionViewModel(
     private val geometryService : GeometryService,
     private val guardarPredio   : GuardarPredioUseCase,
-    private val eliminarPredio  : EliminarPredioUseCase
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(ParcelacionState())
     val state: StateFlow<ParcelacionState> = _state.asStateFlow()
 
-    private val wktWriter = WKTWriter()
-    private val factory   = GeometryFactory(PrecisionModel(), 4326)
-
-    // Fallback para nombres cuando el usuario no edita
-    private var pendingProyectoId     : Long             = 1L
-    private var pendingNombreBase     : String           = ""
-    private var pendingSufijos        : List<String>     = emptyList()
+    private var original: Predio? = null
+    private val pendientes = mutableListOf<Predio>()
+    private var pendingNombreBase = ""
     // Parámetros de subdivisión guardados mientras el usuario traza la línea guía
     private var pendingTipoSubdiv     : TipoSubdivision  = TipoSubdivision.PARTES_IGUALES
     private var pendingValorSubdiv    : Double           = 2.0
 
     fun seleccionarPoligono(predio: Predio) {
+        if (_state.value.procesando) return
+        pendientes.clear()
+        original = predio
+        mostrarBase(predio)
+    }
+
+    fun reiniciar() {
+        if (_state.value.procesando) return
+        original = null
+        pendientes.clear()
+        _state.value = ParcelacionState()
+    }
+
+    private fun mostrarBase(predio: Predio) {
         val wkt      = geometryService.geometriaAWkt(predio.geometry)
         val segmentos = geometryService.calcularDistanciasPorLado(wkt)
         val areaHa   = geometryService.calcularAreaHa(wkt)
         _state.update { it.copy(
             predioBase             = predio,
+            esVia                  = false,
+            error                  = null,
             segmentos              = segmentos,
             areaHa                 = areaHa,
             subparcelas            = emptyList(),
@@ -75,7 +80,6 @@ class ParcelacionViewModel(
             pendienteGuardar       = false,
             puntosLinea            = emptyList(),
             modo                   = ModoParcelacion.IDLE,
-            idOriginalParaEliminar = null
         ) }
     }
 
@@ -90,8 +94,9 @@ class ParcelacionViewModel(
         _state.update { s -> if (s.puntosLinea.isEmpty()) s else s.copy(puntosLinea = s.puntosLinea.dropLast(1)) }
     }
 
-    fun finalizarCorte(nombreOriginal: String, proyectoId: Long) {
+    fun finalizarCorte(nombreOriginal: String) {
         val base   = _state.value.predioBase ?: return
+        if (_state.value.procesando) return
         val puntos = _state.value.puntosLinea
         if (puntos.size < 2) { _state.update { it.copy(error = "Dibuja al menos 2 puntos") }; return }
         _state.update { it.copy(procesando = true) }
@@ -102,12 +107,7 @@ class ParcelacionViewModel(
                 geometryService.cortarConLinea(predioWkt, lineaWkt)
             }.onSuccess { partes ->
                 val sufijos = listOf("_A", "_B")
-                pendingProyectoId = base.proyectoId.takeIf { it > 0L } ?: proyectoId
                 pendingNombreBase = nombreOriginal
-                pendingSufijos    = sufijos
-                // Preservar el id original solo la primera vez (si ya hay uno guardado, mantenerlo)
-                val idOriginal = _state.value.idOriginalParaEliminar
-                    ?: base.id.takeIf { it > 0L }
                 val infos = buildInfos(partes, nombreOriginal, sufijos)
                 _state.update { it.copy(
                     subparcelas            = partes,
@@ -115,7 +115,6 @@ class ParcelacionViewModel(
                     procesando             = false,
                     modo                   = ModoParcelacion.IDLE,
                     pendienteGuardar       = true,
-                    idOriginalParaEliminar = idOriginal
                 ) }
             }.onFailure { e -> _state.update { it.copy(error = e.message, procesando = false) } }
         }
@@ -129,33 +128,20 @@ class ParcelacionViewModel(
     /** El usuario confirmó el ancho y va a trazar el eje — colapsa la card de config */
     fun prepararVia() = _state.update { it.copy(modo = ModoParcelacion.VIA_LINEA) }
 
-    fun finalizarVia(proyectoId: Long, nombreBase: String) {
+    fun finalizarVia(nombreBase: String) {
         val base   = _state.value.predioBase
+        if (_state.value.procesando) return
         val puntos = _state.value.puntosLinea
         if (puntos.size < 2) { _state.update { it.copy(error = "Dibuja al menos 2 puntos") }; return }
         _state.update { it.copy(procesando = true) }
         viewModelScope.launch {
             runCatching {
                 val lineaWkt    = puntosALineaWkt(puntos)
-                val anchoGrados = _state.value.anchoViaMetros / 111_320.0
-                val bufferWkt   = geometryService.aplicarBuffer(lineaWkt, anchoGrados / 2)
-                val bufferGeom  = geometryService.wktAGeometria(bufferWkt)
-                // Corredor de la vía (intersection)
-                val viaGeom = base!!.geometry.intersection(bufferGeom)
-                val viaWkt  = geometryService.geometriaAWkt(viaGeom)
-                // Lotes que quedan a los lados (difference)
-                val restoGeom = base.geometry.difference(bufferGeom)
-                val restoWkts = (0 until restoGeom.numGeometries)
-                    .map { restoGeom.getGeometryN(it) }
-                    .filter { it.geometryType == "Polygon" && !it.isEmpty && it.area > 0 }
-                    .map { geometryService.geometriaAWkt(it) }
-                listOf(viaWkt) + restoWkts
+                geometryService.cortarVia(requireNotNull(base).geometry, lineaWkt, _state.value.anchoViaMetros)
             }.onSuccess { todasPartes ->
                 val restoSize = todasPartes.size - 1
                 val sufijos   = listOf("_via") + ('A'..'Z').take(restoSize).map { "_$it" }
-                pendingProyectoId = base?.proyectoId?.takeIf { it > 0L } ?: proyectoId
                 pendingNombreBase = nombreBase
-                pendingSufijos    = sufijos
                 val infos = buildInfos(todasPartes, nombreBase, sufijos)
                 _state.update { it.copy(
                     subparcelas      = todasPartes,
@@ -176,14 +162,20 @@ class ParcelacionViewModel(
 
     /** Paso 2: guarda los parámetros y entra al modo de trazado de línea guía */
     fun prepararSubdivision(tipo: TipoSubdivision, valor: Double) {
+        if (!valor.isFinite() || valor <= 0 ||
+            (tipo == TipoSubdivision.PARTES_IGUALES && (valor < 2 || valor > 1000 || valor % 1.0 != 0.0))) {
+            _state.update { it.copy(error = "Indica un valor positivo; para partes iguales, un entero entre 2 y 1000.") }
+            return
+        }
         pendingTipoSubdiv  = tipo
         pendingValorSubdiv = valor
         _state.update { it.copy(modo = ModoParcelacion.SUBDIVISION_LINEA, puntosLinea = emptyList()) }
     }
 
     /** Paso 3: el usuario finalizó la línea guía → calcular y previsualizar */
-    fun finalizarSubdivision(proyectoId: Long, nombreBase: String) {
+    fun finalizarSubdivision(nombreBase: String) {
         val base   = _state.value.predioBase ?: return
+        if (_state.value.procesando) return
         val puntos = _state.value.puntosLinea
         if (puntos.size < 2) { _state.update { it.copy(error = "Dibuja al menos 2 puntos para la dirección") }; return }
         val wkt  = geometryService.geometriaAWkt(base.geometry)
@@ -192,35 +184,36 @@ class ParcelacionViewModel(
         // Ángulo de la línea guía: bearing desde el primer al último punto
         val (lat1, lon1) = puntos.first()
         val (lat2, lon2) = puntos.last()
-        val anguloRad = atan2(lat2 - lat1, lon2 - lon1)  // ángulo estándar: atan2(dy, dx) en sistema lon=X lat=Y
+        if (GeometryService.distanciaMetros(lat1, lon1, lat2, lon2) < 0.01) {
+            _state.update { it.copy(error = "Traza un eje con dos puntos distintos", procesando = false) }
+            return
+        }
+        val inicio = Coordinate(lon1, lat1)
+        val fin = Coordinate(lon2, lat2)
 
+        val tipo = pendingTipoSubdiv
+        val valor = pendingValorSubdiv
         viewModelScope.launch {
             runCatching {
-                val tipo  = pendingTipoSubdiv
-                val valor = pendingValorSubdiv
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val servicio = GeometryService()
+                val anguloRad = servicio.anguloEje(base.geometry, inicio, fin)
                 when (tipo) {
                     TipoSubdivision.POR_AREA -> {
                         // Piezas de área exacta + residual
-                        geometryService.dividirPorAreaObjetivo(wkt, valor, anguloRad)
+                        servicio.dividirPorAreaObjetivo(wkt, valor, anguloRad)
                     }
-                    else -> {
-                        val n = when (tipo) {
-                            TipoSubdivision.PARTES_IGUALES  -> valor.toInt()
-                            TipoSubdivision.FRENTE_OBJETIVO -> {
-                                val segs   = geometryService.calcularDistanciasPorLado(wkt)
-                                val frente = segs.maxOf { it.distanciaMetros }
-                                (frente / valor).toInt().coerceAtLeast(2)
-                            }
-                            else -> 2
-                        }
-                        geometryService.dividirEnFranjasAngulado(wkt, n, anguloRad)
-                    }
+                    TipoSubdivision.PARTES_IGUALES ->
+                        servicio.dividirEnFranjasAngulado(wkt, valor.toInt(), anguloRad)
+                    TipoSubdivision.FRENTE_OBJETIVO ->
+                        servicio.dividirPorFrenteObjetivo(wkt, valor, inicio, fin)
+                }.also { require(it.size >= 2) { "El objetivo debe ser menor que el área o el frente disponible." } }
                 }
             }.onSuccess { partes ->
-                val sufijos = partes.indices.map { " ${it + 1}" }
-                pendingProyectoId = base.proyectoId.takeIf { it > 0L } ?: proyectoId
+                val sufijos = partes.indices.map { " ${it + 1}" }.toMutableList()
+                if (tipo == TipoSubdivision.POR_AREA && geometryService.calcularAreaHa(partes.last()) < valor - 1e-8)
+                    sufijos[sufijos.lastIndex] = " · Residual"
                 pendingNombreBase = nombreBase
-                pendingSufijos    = sufijos
                 val infos = buildInfos(partes, nombreBase, sufijos)
                 _state.update { it.copy(
                     subparcelas      = partes,
@@ -244,85 +237,59 @@ class ParcelacionViewModel(
     }
 
     // ── Seleccionar subparcela de un corte para cortarla de nuevo ────────────
-    fun seleccionarSubparcelaComoBase(index: Int) {
-        val wkt     = _state.value.subparcelas.getOrNull(index) ?: return
-        val otros   = _state.value.subparcelas.filterIndexed   { i, _ -> i != index }
-        val otrosInfo = _state.value.subparcelasInfo.filterIndexed { i, _ -> i != index }
-        val info    = _state.value.subparcelasInfo.getOrNull(index)
-        val geom    = runCatching { geometryService.wktAGeometria(wkt) }.getOrNull() ?: return
-        val nombre  = info?.nombre?.ifBlank { null } ?: "${pendingNombreBase}_${index + 1}"
-        val tempPredio = Predio(
-            id         = 0L,
-            proyectoId = pendingProyectoId,
-            nombre     = nombre,
-            geometry   = geom,
-            area       = info?.areaHa ?: 0.0
-        )
-        val segmentos = geometryService.calcularDistanciasPorLado(wkt)
-        val areaHa    = geometryService.calcularAreaHa(wkt)
-        val origId    = _state.value.idOriginalParaEliminar
-
-        viewModelScope.launch {
-            // Guardar los demás fragmentos en DB (quedan visibles como contexto)
-            otros.forEachIndexed { i, otroWkt ->
-                runCatching {
-                    val oi = otrosInfo.getOrElse(i) { SubparcelaEditable(nombre = "${pendingNombreBase}_${i + 1}") }
-                    guardarPredio(Predio(
-                        proyectoId  = pendingProyectoId,
-                        nombre      = oi.nombre.ifBlank { "${pendingNombreBase}_${i + 1}" },
-                        propietario = oi.propietario,
-                        geometry    = geometryService.wktAGeometria(otroWkt),
-                        area        = geometryService.calcularAreaHa(otroWkt),
-                        perimetro   = geometryService.calcularPerimetroM(otroWkt)
-                    ))
-                }
-            }
-            // Eliminar el polígono original de DB (ya está reemplazado por los fragmentos)
-            if (origId != null && origId > 0L) eliminarPredio(origId)
-
-            _state.update { it.copy(
-                predioBase             = tempPredio,
-                segmentos              = segmentos,
-                areaHa                 = areaHa,
-                subparcelas            = emptyList(),
-                subparcelasInfo        = emptyList(),
-                pendienteGuardar       = false,
-                puntosLinea            = emptyList(),
-                modo                   = ModoParcelacion.IDLE,
-                idOriginalParaEliminar = null  // original ya eliminado
-            ) }
+    private fun resultados(s: ParcelacionState): List<Predio> {
+        val base = requireNotNull(s.predioBase)
+        return s.subparcelas.mapIndexed { i, wkt ->
+            val info = s.subparcelasInfo[i]
+            base.copy(id = 0L, nombre = info.nombre.ifBlank { "$pendingNombreBase ${i+1}" },
+                propietario = info.propietario, geometry = geometryService.wktAGeometria(wkt),
+                area = geometryService.calcularAreaHa(wkt), perimetro = geometryService.calcularPerimetroM(wkt))
         }
     }
 
-    // ── Confirmar / Deshacer ──────────────────────────────────────────────────
+    fun seleccionarSubparcelaComoBase(index: Int) {
+        val s = _state.value
+        if (s.procesando || !s.pendienteGuardar || index !in s.subparcelas.indices) return
+        val piezas = resultados(s)
+        pendientes.addAll(piezas.filterIndexed { i, _ -> i != index })
+        mostrarBase(piezas[index])
+    }
+
     fun confirmarGuardado() {
+        val s = _state.value
+        val base = original ?: return
+        if (s.procesando || !s.pendienteGuardar || s.subparcelas.size < 2) return
+        _state.update { it.copy(procesando = true, error = null) }
         viewModelScope.launch {
-            // Usa el id original rastreado; si no hay (cortes sucesivos), usa predioBase.id
-            val elimId = _state.value.idOriginalParaEliminar
-                ?: _state.value.predioBase?.id
-            guardarResultados()
-            if (elimId != null && elimId > 0L) eliminarPredio(elimId)
-            // subparcelas se mantienen para que las etiquetas de área/distancia sigan visibles.
-            // Se limpian cuando el usuario selecciona un nuevo polígono o cancela.
-            _state.update { it.copy(
-                pendienteGuardar       = false,
-                esVia                  = false,
-                idOriginalParaEliminar = null
-            ) }
+            try {
+                val piezas = pendientes + resultados(s)
+                geometryService.validarParticion(base.geometry, piezas.map { it.geometry })
+                guardarPredio.reemplazarPoligono(base, piezas)
+                original = null
+                pendientes.clear()
+                _state.value = ParcelacionState()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _state.update { it.copy(procesando = false, error = e.message ?: "No se pudo guardar la división") }
+            }
         }
     }
 
     fun deshacerResultado() {
+        if (_state.value.procesando) return
         _state.update { it.copy(
             subparcelas      = emptyList(),
             subparcelasInfo  = emptyList(),
             pendienteGuardar = false,
             esVia            = false
-            // idOriginalParaEliminar se mantiene para el próximo intento de corte
+
         ) }
     }
 
     fun cancelar() {
+        if (_state.value.procesando) return
+        pendientes.clear()
+        original?.let { mostrarBase(it) }
         pendingTipoSubdiv  = TipoSubdivision.PARTES_IGUALES
         pendingValorSubdiv = 2.0
         _state.update { it.copy(
@@ -331,7 +298,6 @@ class ParcelacionViewModel(
             subparcelas            = emptyList(),
             subparcelasInfo        = emptyList(),
             pendienteGuardar       = false,
-            idOriginalParaEliminar = null
         ) }
     }
 
@@ -348,26 +314,7 @@ class ParcelacionViewModel(
         wkts.mapIndexed { i, wkt ->
             val nombre = "$nombreBase${sufijos.getOrElse(i) { " ${i + 1}" }}"
             val area   = runCatching { geometryService.calcularAreaHa(wkt) }.getOrDefault(0.0)
-            SubparcelaEditable(nombre = nombre, areaHa = area)
+            SubparcelaEditable(nombre = nombre, areaHa = area, propietario = _state.value.predioBase?.propietario.orEmpty())
         }
 
-    private suspend fun guardarResultados() {
-        val partes = _state.value.subparcelas
-        val infos  = _state.value.subparcelasInfo
-        partes.forEachIndexed { i, wkt ->
-            runCatching {
-                val geom        = geometryService.wktAGeometria(wkt)
-                val info        = infos.getOrElse(i) { SubparcelaEditable(nombre = "$pendingNombreBase ${i + 1}") }
-                val nombre      = info.nombre.ifBlank { "$pendingNombreBase ${i + 1}" }
-                guardarPredio(Predio(
-                    proyectoId  = pendingProyectoId,
-                    nombre      = nombre,
-                    propietario = info.propietario,
-                    geometry    = geom,
-                    area        = geometryService.calcularAreaHa(wkt),
-                    perimetro   = geometryService.calcularPerimetroM(wkt)
-                ))
-            }
-        }
-    }
 }

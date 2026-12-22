@@ -20,21 +20,22 @@ import kotlin.math.abs
 
 @Composable
 fun CoordInputDialog(
+    epsg: Int = 4326,
     coordFormat: CoordFormat = CoordFormat.DECIMAL,
     onDismiss  : () -> Unit,
     onConfirm  : (PuntoGps) -> Unit
 ) {
-    if (coordFormat == CoordFormat.DMS) {
+    if (epsg == 4326 && coordFormat == CoordFormat.DMS) {
         CoordInputDms(onDismiss, onConfirm)
     } else {
-        CoordInputDecimal(onDismiss, onConfirm)
+        CoordInputDecimal(epsg, onDismiss, onConfirm)
     }
 }
 
 // ── Ingreso decimal (lat/lon) ─────────────────────────────────────────────────
 
 @Composable
-private fun CoordInputDecimal(onDismiss: () -> Unit, onConfirm: (PuntoGps) -> Unit) {
+private fun CoordInputDecimal(epsg: Int, onDismiss: () -> Unit, onConfirm: (PuntoGps) -> Unit) {
     var lat   by remember { mutableStateOf("") }
     var lon   by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -45,8 +46,8 @@ private fun CoordInputDecimal(onDismiss: () -> Unit, onConfirm: (PuntoGps) -> Un
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(s.ingresarCoord, color = AzulHeader, fontWeight = FontWeight.Bold, fontSize = 16.sp)
 
-                CampoCoord("${s.latitud}  (ej: 4.609800)",   lat, KeyboardType.Decimal) { lat = it; error = null }
-                CampoCoord("${s.longitud} (ej: -74.081700)", lon, KeyboardType.Decimal) { lon = it; error = null }
+                CampoCoord(if (epsg != 4326) "Norte (m) · EPSG $epsg" else "${s.latitud}  (ej: 4.609800)",   lat, KeyboardType.Decimal) { lat = it; error = null }
+                CampoCoord(if (epsg != 4326) "Este (m)" else "${s.longitud} (ej: -74.081700)", lon, KeyboardType.Decimal) { lon = it; error = null }
 
                 error?.let { Text(it, color = Color(0xFFEF5350), fontSize = 11.sp) }
 
@@ -54,10 +55,13 @@ private fun CoordInputDecimal(onDismiss: () -> Unit, onConfirm: (PuntoGps) -> Un
                     onDismiss  = onDismiss,
                     habilitado = lat.isNotBlank() && lon.isNotBlank(),
                     onCapturar = {
-                        val latD = lat.toDoubleOrNull()
-                        val lonD = lon.toDoubleOrNull()
+                        val latD = lat.replace(',','.').toDoubleOrNull()
+                        val lonD = lon.replace(',','.').toDoubleOrNull()
                         if (latD == null || lonD == null) { error = s.coordInvalidas; return@BotonesCoord }
-                        onConfirm(PuntoGps(latD, lonD)); onDismiss()
+                        val punto = runCatching { com.act.geomapper.data.settings.Proyeccion(epsg).punto(lonD,latD) }
+                            .getOrNull() ?: run { error = s.coordInvalidas; return@BotonesCoord }
+                        onConfirm(punto)
+                        onDismiss()
                     }
                 )
             }

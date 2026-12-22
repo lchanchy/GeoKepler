@@ -6,18 +6,16 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.act.geomapper.domain.models.Predio
 import com.act.geomapper.domain.models.Proyecto
-import org.locationtech.jts.io.WKTReader
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-enum class ExportFormat { GEOJSON, KML, GPX }
+enum class ExportFormat { GEOJSON, KML, GPX, SHP }
 
 class ExportService(private val context: Context) {
 
-    private val wktReader = WKTReader()
     private val sdf = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
 
     fun exportar(
@@ -25,41 +23,51 @@ class ExportService(private val context: Context) {
         predios: List<Predio>,
         formato: ExportFormat
     ): Uri {
+        val entidadesProyecto = LayerCodec.projectEntities(proyecto.id, predios)
         val fechaStr = sdf.format(Date())
-        val nombreBase = "${proyecto.nombre.replace(" ", "_")}_$fechaStr"
+        val nombreBase = "${LayerCodec.safeName(proyecto.nombre)}_${fechaStr}_${UUID.randomUUID()}"
         val outDir = File(context.cacheDir, "export").also { it.mkdirs() }
 
         val file = when (formato) {
-            ExportFormat.GEOJSON -> exportarGeoJson(predios, outDir, "$nombreBase.geojson")
-            ExportFormat.KML     -> exportarKml(proyecto, predios, outDir, "$nombreBase.kml")
-            ExportFormat.GPX     -> exportarGpx(predios, outDir, "$nombreBase.gpx")
+            ExportFormat.SHP -> File(outDir, "${nombreBase}_SHP.zip").also { file ->
+                file.outputStream().buffered().use { ShapefileWriter.write(entidadesProyecto, it) }
+            }
+            ExportFormat.GEOJSON -> exportarGeoJson(entidadesProyecto, outDir, "$nombreBase.geojson")
+            ExportFormat.KML     -> exportarKml(proyecto, entidadesProyecto, outDir, "$nombreBase.kml")
+            ExportFormat.GPX     -> exportarGpx(entidadesProyecto, outDir, "$nombreBase.gpx")
         }
 
         return FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
     }
 
     fun exportarZip(proyecto: Proyecto, predios: List<Predio>): Uri {
+        val entidadesProyecto = LayerCodec.projectEntities(proyecto.id, predios)
         val fechaStr = sdf.format(Date())
-        val nombreBase = "${proyecto.nombre.replace(" ", "_")}_$fechaStr"
+        val nombreBase = "${LayerCodec.safeName(proyecto.nombre)}_${fechaStr}_${UUID.randomUUID()}"
         val outDir = File(context.cacheDir, "export").also { it.mkdirs() }
 
-        val geoJson = exportarGeoJson(predios, outDir, "$nombreBase.geojson")
-        val kml     = exportarKml(proyecto, predios, outDir, "$nombreBase.kml")
+        // Una única fuente de geometrías evita duplicados al volver a importar
+        // el ZIP, ya que el importador admite tanto GeoJSON como KML.
+        val geoJson = exportarGeoJson(entidadesProyecto, outDir, "$nombreBase.geojson")
 
         val zipFile = File(outDir, "$nombreBase.zip")
         ZipOutputStream(zipFile.outputStream()).use { zip ->
-            listOf(geoJson, kml).forEach { f ->
-                zip.putNextEntry(ZipEntry(f.name))
-                f.inputStream().use { it.copyTo(zip) }
-                zip.closeEntry()
-            }
+            zip.putNextEntry(ZipEntry(geoJson.name))
+            geoJson.inputStream().use { it.copyTo(zip) }
+            zip.closeEntry()
         }
         return FileProvider.getUriForFile(context, "${context.packageName}.provider", zipFile)
     }
 
     fun compartir(uri: Uri, nombreArchivo: String) {
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type     = "application/zip"
+            type = when (nombreArchivo.substringAfterLast('.').lowercase()) {
+                "geojson", "json" -> "application/geo+json"
+                "kml" -> "application/vnd.google-earth.kml+xml"
+                "gpx" -> "application/gpx+xml"
+                else -> "application/zip"
+            }
+            clipData = android.content.ClipData.newRawUri(nombreArchivo, uri)
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, "GeoKepler — $nombreArchivo")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -69,68 +77,12 @@ class ExportService(private val context: Context) {
         })
     }
 
-    // ── Formatos ────────────────────────────────────────────────────────────
+    private fun exportarGeoJson(predios: List<Predio>, dir: File, nombre: String): File =
+        File(dir, nombre).also { it.writeText(LayerCodec.geoJson(predios)) }
 
-    private fun exportarGeoJson(predios: List<Predio>, dir: File, nombre: String): File {
-        val features = predios.joinToString(",\n") { p ->
-            val geom = p.geometry
-            val coordsJson = geomToGeoJsonCoords(geom)
-            val tipo = when {
-                geom.geometryType == "Point"   -> "Point"
-                geom.geometryType == "LineString" -> "LineString"
-                else -> "Polygon"
-            }
-            """
-            {
-              "type": "Feature",
-              "properties": {
-                "id": ${p.id},
-                "nombre": "${p.nombre}",
-                "propietario": "${p.propietario}",
-                "area_ha": ${p.area},
-                "perimetro_m": ${p.perimetro},
-                "tipo": "${p.tipo}"
-              },
-              "geometry": { "type": "$tipo", "coordinates": $coordsJson }
-            }""".trimIndent()
-        }
-        val content = """{"type":"FeatureCollection","features":[$features]}"""
-        return File(dir, nombre).also { it.writeText(content) }
-    }
+    private fun exportarKml(proyecto: Proyecto, predios: List<Predio>, dir: File, nombre: String): File =
+        File(dir, nombre).also { it.writeText(LayerCodec.kml(proyecto.nombre, predios)) }
 
-    private fun exportarKml(proyecto: Proyecto, predios: List<Predio>, dir: File, nombre: String): File {
-        val placemarks = predios.joinToString("\n") { p ->
-            val coords = p.geometry.coordinates.joinToString(" ") { c -> "${c.x},${c.y},0" }
-            """
-            <Placemark>
-              <name>${p.nombre}</name>
-              <description>${p.propietario} · ${p.area} ha</description>
-              <Polygon><outerBoundaryIs><LinearRing><coordinates>$coords</coordinates></LinearRing></outerBoundaryIs></Polygon>
-            </Placemark>""".trimIndent()
-        }
-        val content = """<?xml version="1.0" encoding="UTF-8"?>
-<kml xmlns="http://www.opengis.net/kml/2.2">
-  <Document><name>${proyecto.nombre}</name>$placemarks</Document>
-</kml>"""
-        return File(dir, nombre).also { it.writeText(content) }
-    }
-
-    private fun exportarGpx(predios: List<Predio>, dir: File, nombre: String): File {
-        val waypoints = predios.joinToString("\n") { p ->
-            val c = p.geometry.centroid.coordinate
-            """<wpt lat="${c.y}" lon="${c.x}"><name>${p.nombre}</name><desc>${p.propietario}</desc></wpt>"""
-        }
-        val content = """<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="GeoKepler">$waypoints</gpx>"""
-        return File(dir, nombre).also { it.writeText(content) }
-    }
-
-    private fun geomToGeoJsonCoords(geom: org.locationtech.jts.geom.Geometry): String {
-        val coords = geom.coordinates
-        return when (geom.geometryType) {
-            "Point"      -> "[${coords[0].x},${coords[0].y}]"
-            "LineString" -> "[${coords.joinToString(",") { "[${it.x},${it.y}]" }}]"
-            else         -> "[[${coords.joinToString(",") { "[${it.x},${it.y}]" }}]]"
-        }
-    }
+    private fun exportarGpx(predios: List<Predio>, dir: File, nombre: String): File =
+        File(dir, nombre).also { it.writeText(LayerCodec.gpx(predios)) }
 }

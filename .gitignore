@@ -23,3 +23,8 @@ keystore.properties
 Thumbs.db
 .claude/
 *.hprof
+app/release/
+*.apk
+*.aab
+.agents/
+skills-lock.json

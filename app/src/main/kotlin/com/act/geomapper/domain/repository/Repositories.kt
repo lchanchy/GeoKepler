@@ -13,6 +13,9 @@ interface ProyectoRepository {
 }
 
 interface PredioRepository {
+    suspend fun reemplazarPoligono(base: Predio, partes: List<Predio>)
+    suspend fun mover(id: Long, origen: Long, destino: Long)
+    suspend fun insertarLote(entidades: List<Predio>)
     fun observarTodos(): Flow<List<Predio>>
     fun observarPorProyecto(proyectoId: Long): Flow<List<Predio>>
     suspend fun obtenerPorId(id: Long): Predio?

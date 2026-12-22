@@ -27,22 +27,21 @@ class ProyectoViewModel(
 
     init {
         viewModelScope.launch {
-            // Garantizar que exista al menos un proyecto ANTES de que la UI pueda capturar.
-            // Flow.first() es síncrono dentro del coroutine — elimina la race condition.
-            val inicial = obtenerProyectos().first()
-            if (inicial.isEmpty()) {
-                runCatching { crearProyecto("Proyecto por defecto") }
-            }
-            // Ahora suscribir el Flow continuo para actualizaciones
+            // Room inserta "Sin proyecto" antes de emitir la primera lista.
             obtenerProyectos()
                 .catch { e -> _uiState.update { it.copy(error = e.message, cargando = false) } }
                 .collect { lista ->
                     _uiState.update { s ->
+                        val seleccionValida = s.proyectoSeleccionadoId
+                            ?.takeIf { id -> lista.any { it.id == id } }
                         s.copy(
                             proyectos  = lista,
                             cargando   = false,
-                            // Auto-seleccionar si ninguno está seleccionado
-                            proyectoSeleccionadoId = s.proyectoSeleccionadoId
+                            // Mantener la selección solo mientras el proyecto exista.
+                            // Si se eliminó, priorizar otro proyecto del usuario y dejar
+                            // "Sin proyecto" (id=1) únicamente como respaldo.
+                            proyectoSeleccionadoId = seleccionValida
+                                ?: lista.firstOrNull { it.id != 1L }?.id
                                 ?: lista.firstOrNull()?.id
                         )
                     }
@@ -52,7 +51,11 @@ class ProyectoViewModel(
 
     fun crear(nombre: String, descripcion: String = "") {
         viewModelScope.launch {
-            runCatching { crearProyecto(nombre, descripcion) }
+            runCatching {
+                val nuevoId = crearProyecto(nombre, descripcion)
+                uiState.first { s -> s.proyectos.any { it.id == nuevoId } }
+                seleccionar(nuevoId)
+            }
                 .onFailure { e -> _uiState.update { it.copy(error = e.message) } }
         }
     }
@@ -64,7 +67,9 @@ class ProyectoViewModel(
         }
     }
 
-    fun seleccionar(id: Long?) = _uiState.update { it.copy(proyectoSeleccionadoId = id) }
+    fun seleccionar(id: Long) = _uiState.update { s ->
+        if (s.cargando || s.proyectos.any { it.id == id }) s.copy(proyectoSeleccionadoId = id) else s
+    }
 
     fun limpiarError() = _uiState.update { it.copy(error = null) }
 }

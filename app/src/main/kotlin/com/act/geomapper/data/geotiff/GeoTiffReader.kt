@@ -1,7 +1,5 @@
 package com.act.geomapper.data.geotiff
 
-import android.graphics.Bitmap
-import android.graphics.Color
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -19,15 +17,12 @@ import kotlin.math.tan
 class GeoTiffUnsupportedException(message: String) : Exception(message)
 
 data class GeoTiffResult(
-    val bitmap: Bitmap,
-    val norte : Double,
-    val sur   : Double,
-    val este  : Double,
-    val oeste : Double
+    val pixels: IntArray, val width: Int, val height: Int,
+    val corners: List<Pair<Double, Double>>
 )
 
 /**
- * Lector mínimo de GeoTIFF (baseline): TIFF 8 bits/canal, gris/RGB/RGBA, chunky,
+ * Lector mínimo de GeoTIFF (baseline): TIFF 8/16 bits/canal, gris/RGB/RGBA, chunky,
  * sin comprimir / PackBits / Deflate / LZW, en tiras o en mosaicos (tiles).
  * Georreferenciación: ModelPixelScale+ModelTiepoint o ModelTransformation,
  * con CRS geográfico (grados), UTM WGS84 o MAGNA-SIRGAS (Colombia, IGAC).
@@ -49,12 +44,11 @@ object GeoTiffReader {
 
     // EPSG (Colombia, IGAC) — zonas MAGNA-SIRGAS y el Origen-Nacional (9377)
     private val MAGNA_ZONES = mapOf(
-        3116 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -74.077750417, 1.0, 1_000_000.0, 1_000_000.0),
-        3117 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -72.077750417, 1.0, 1_000_000.0, 1_000_000.0),
-        3118 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -70.077750417, 1.0, 1_000_000.0, 1_000_000.0),
-        3119 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -76.077750417, 1.0, 1_000_000.0, 1_000_000.0),
-        3120 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -78.077750417, 1.0, 1_000_000.0, 1_000_000.0),
-        3121 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -80.077750417, 1.0, 1_000_000.0, 1_000_000.0),
+        3114 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -80.0775079166667, 1.0, 1_000_000.0, 1_000_000.0),
+        3115 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -77.0775079166667, 1.0, 1_000_000.0, 1_000_000.0),
+        3116 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -74.0775079166667, 1.0, 1_000_000.0, 1_000_000.0),
+        3117 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -71.0775079166667, 1.0, 1_000_000.0, 1_000_000.0),
+        3118 to TmParams(GRS80_A, GRS80_F, MAGNA_LAT0, -68.0775079166667, 1.0, 1_000_000.0, 1_000_000.0),
         9377 to TmParams(GRS80_A, GRS80_F, 4.0, -73.0, 0.9992, 5_000_000.0, 2_000_000.0)
     )
 
@@ -97,10 +91,10 @@ object GeoTiffReader {
         }
         estirarContraste(pixeles)
         onProgress(95)
-        val bitmap = Bitmap.createBitmap(pixeles, outW, outH, Bitmap.Config.ARGB_8888)
+
         onProgress(100)
 
-        return GeoTiffResult(bitmap, norte = bbox[0], sur = bbox[1], este = bbox[2], oeste = bbox[3])
+        return GeoTiffResult(pixeles, outW, outH, bbox)
     }
 
     /**
@@ -175,6 +169,7 @@ object GeoTiffReader {
             val count = buf.getInt(pos + 4).toLong() and 0xFFFFFFFFL
             val sz    = typeSize(type).toLong() * count
             val dataOffset = if (sz <= 4L) (pos + 8).toLong() else (buf.getInt(pos + 8).toLong() and 0xFFFFFFFFL)
+            require(dataOffset + sz <= buf.limit() && count <= 16_777_216) { "Etiqueta TIFF inválida" }
             map[tag] = Tag(type, count, dataOffset)
             pos += 12
         }
@@ -222,79 +217,34 @@ object GeoTiffReader {
         return result
     }
 
-    private fun extraerGeoreferencia(ifd: Map<Int, Tag>, buf: ByteBuffer, width: Int, height: Int): DoubleArray {
-        val pixelScaleTag = ifd[33550]
-        val tiepointTag   = ifd[33922]
-        val transformTag  = ifd[34264]
-
-        val minX: Double; val maxX: Double; val minY: Double; val maxY: Double
-
-        when {
-            transformTag != null -> {
-                val m = readDoubleArray(buf, transformTag)
-                fun aModelo(col: Double, row: Double) =
-                    (m[0] * col + m[1] * row + m[3]) to (m[4] * col + m[5] * row + m[7])
-                val esquinas = listOf(
-                    aModelo(0.0, 0.0), aModelo(width.toDouble(), 0.0),
-                    aModelo(0.0, height.toDouble()), aModelo(width.toDouble(), height.toDouble())
-                )
-                minX = esquinas.minOf { it.first };  maxX = esquinas.maxOf { it.first }
-                minY = esquinas.minOf { it.second };  maxY = esquinas.maxOf { it.second }
+    private fun extraerGeoreferencia(ifd: Map<Int, Tag>, buf: ByteBuffer, width: Int, height: Int): List<Pair<Double,Double>> {
+        val keys = parseGeoKeys(ifd, buf)
+        val proj = keys[3072]
+        val shift = if (keys[1025] == 2) -0.5 else 0.0
+        val m = ifd[34264]?.let { readDoubleArray(buf, it) }
+        val scale = ifd[33550]?.let { readDoubleArray(buf,it) }
+        val tie = ifd[33922]?.let { readDoubleArray(buf,it) }
+        fun corner(col: Double, row: Double): Pair<Double,Double> {
+            val i = col + shift
+            val j = row + shift
+            val (x,y) = when {
+                m != null -> (m[0]*i + m[1]*j + m[3]) to (m[4]*i + m[5]*j + m[7])
+                scale != null && tie != null -> (tie[3] + (i-tie[0])*scale[0]) to (tie[4] - (j-tie[1])*scale[1])
+                else -> error("El TIFF no tiene georreferenciación incrustada.")
             }
-            pixelScaleTag != null && tiepointTag != null -> {
-                val escala = readDoubleArray(buf, pixelScaleTag)
-                val tie    = readDoubleArray(buf, tiepointTag)
-                val i0 = tie[0]; val j0 = tie[1]; val x0 = tie[3]; val y0 = tie[4]
-                val sx = escala[0]; val sy = escala[1]
-                val origenX = x0 - i0 * sx
-                val origenY = y0 + j0 * sy
-                minX = origenX
-                maxX = origenX + width * sx
-                maxY = origenY
-                minY = origenY - height * sy
+            val ll = when {
+                proj == 3857 -> webMercatorInverso(x,y)
+                proj != null && esUtmWgs84(proj) -> inversaTransversaMercator(x,y,utmParams(proj))
+                proj != null && proj in MAGNA_ZONES -> inversaTransversaMercator(x,y,MAGNA_ZONES.getValue(proj))
+                proj == null && keys[1024] != 1 && (keys[1024] == 2 || keys[2048] in listOf(4326,4686)) -> x to y
+                else -> error("Sistema de coordenadas no soportado (EPSG:$proj)")
             }
-            else -> throw GeoTiffUnsupportedException(
-                "El TIFF no tiene georreferenciación incrustada (no es un GeoTIFF)."
-            )
+            require(ll.first in -180.0..180.0 && ll.second in -90.0..90.0) { "GeoTIFF fuera de rango" }
+            return ll
         }
-
-        val geoKeys  = parseGeoKeys(ifd, buf)
-        val modelType = geoKeys[1024]
-        val geogCode  = geoKeys[2048]
-        val projCode  = geoKeys[3072]
-
-        return when {
-            modelType == 2 || (geogCode != null && geogCode != 32767) ->
-                doubleArrayOf(maxY, minY, maxX, minX)
-
-            projCode == 3857 -> {
-                val (loMin, laMin) = webMercatorInverso(minX, minY)
-                val (loMax, laMax) = webMercatorInverso(maxX, maxY)
-                doubleArrayOf(laMax, laMin, loMax, loMin)
-            }
-
-            projCode != null && esUtmWgs84(projCode) -> {
-                val params = utmParams(projCode)
-                val esquinas = listOf(minX to minY, maxX to minY, minX to maxY, maxX to maxY)
-                    .map { (x, y) -> inversaTransversaMercator(x, y, params) }
-                doubleArrayOf(
-                    esquinas.maxOf { it.second }, esquinas.minOf { it.second },
-                    esquinas.maxOf { it.first },  esquinas.minOf { it.first }
-                )
-            }
-
-            projCode != null && MAGNA_ZONES.containsKey(projCode) -> {
-                val params = MAGNA_ZONES.getValue(projCode)
-                val esquinas = listOf(minX to minY, maxX to minY, minX to maxY, maxX to maxY)
-                    .map { (x, y) -> inversaTransversaMercator(x, y, params) }
-                doubleArrayOf(
-                    esquinas.maxOf { it.second }, esquinas.minOf { it.second },
-                    esquinas.maxOf { it.first },  esquinas.minOf { it.first }
-                )
-            }
-
-            else -> throw GeoTiffUnsupportedException("Sistema de coordenadas no soportado (EPSG:${projCode ?: "desconocido"}).")
-        }
+        val w = width.toDouble()
+        val h = height.toDouble()
+        return listOf(corner(0.0,0.0), corner(w,0.0), corner(w,h), corner(0.0,h))
     }
 
     private fun esUtmWgs84(epsg: Int) = epsg in 32601..32660 || epsg in 32701..32760
@@ -373,11 +323,14 @@ object GeoTiffReader {
         onProgress: (Int) -> Unit = {}
     ): Triple<IntArray, Int, Int> {
         val bitsPerSample = readLongArray(buf, ifd[258] ?: throw GeoTiffUnsupportedException("TIFF sin BitsPerSample"))
-        if (bitsPerSample.any { it != 8L }) {
-            throw GeoTiffUnsupportedException("Solo se soportan TIFF de 8 bits por canal")
-        }
+        val bits = bitsPerSample.first()
+        require(bits in listOf(8L,16L) && bitsPerSample.all { it == bits } &&
+            ifd[339]?.let { readLongArray(buf,it).all { n -> n == 1L } } != false) { "Se requieren canales de 8 o 16 bits sin signo" }
+        val bytes = bits.toInt()/8
+        val predictor = ifd[317]?.let { readLongArray(buf,it)[0] } ?: 1L
+        require(predictor in 1L..2L) { "Predictor TIFF no soportado" }
         val samplesPerPixel = ifd[277]?.let { readLongArray(buf, it)[0] } ?: 1L
-        if (samplesPerPixel < 1L) {
+        if (samplesPerPixel !in 1L..64L) {
             throw GeoTiffUnsupportedException("Formato de color TIFF no soportado ($samplesPerPixel canales)")
         }
         val planarConfig = ifd[284]?.let { readLongArray(buf, it)[0] } ?: 1L
@@ -386,7 +339,10 @@ object GeoTiffReader {
         }
         val compression = ifd[259]?.let { readLongArray(buf, it)[0] } ?: 1L
         val photometric = ifd[262]?.let { readLongArray(buf, it)[0] } ?: 1L
-        val spp = samplesPerPixel.toInt()
+        val channels = samplesPerPixel.toInt()
+        val spp = channels * bytes
+        val alpha = ifd[338]?.let { readLongArray(buf,it).first() in 1L..2L } == true
+        require(photometric in 0L..2L) { "Modelo de color TIFF no soportado" }
 
         val maxDim = 2048
         val factor = maxOf(1, (maxOf(width, height) + maxDim - 1) / maxDim)
@@ -394,32 +350,38 @@ object GeoTiffReader {
         val outH = (height + factor - 1) / factor
         val salida = IntArray(outW * outH)
 
-        fun descomprimir(raw: ByteArray, esperado: Int): ByteArray = when (compression) {
-            1L          -> raw
-            32773L      -> packBitsDecode(raw, esperado)
-            5L          -> lzwDecode(raw)
-            8L, 32946L  -> deflateDecode(raw, esperado)
-            else        -> throw GeoTiffUnsupportedException("Compresión TIFF no soportada (código $compression)")
+        fun descomprimir(raw: ByteArray, stride: Int, rows: Int): ByteArray {
+            require(stride.toLong()*rows in 1..67108864L) { "Bloque TIFF demasiado grande. Utiliza mosaicos." }
+            val expected = stride*rows
+            val data = when (compression) {
+                1L -> raw
+                32773L -> packBitsDecode(raw,expected)
+                5L -> lzwDecode(raw,expected)
+                8L,32946L -> deflateDecode(raw,expected)
+                else -> error("Compresión TIFF no soportada ($compression)")
+            }
+            require(data.size >= expected) { "Bloque TIFF incompleto" }
+            if (predictor == 2L) {
+                val b = ByteBuffer.wrap(data).order(buf.order())
+                repeat(rows) { row ->
+                    for (k in row*stride+spp until (row+1)*stride step bytes) {
+                        if (bytes == 1) data[k] = (data[k]+data[k-spp]).toByte()
+                        else b.putShort(k,(b.getShort(k)+b.getShort(k-spp)).toShort())
+                    }
+                }
+            }
+            return data
         }
 
-        // Bandas: 1=gris, 2=gris+extra (se ignora), 3=RGB, 4=RGBA, >4=multiespectral
-        // (ej. drones agrícolas con NIR/red-edge) — se usan las 3 primeras como RGB y se
-        // ignoran las bandas adicionales, en vez de rechazar el archivo.
-        fun colorDe(datos: ByteArray, off: Int): Int = when {
-            spp == 1 -> {
-                var v = datos[off].toInt() and 0xFF
-                if (photometric == 0L) v = 255 - v
-                Color.rgb(v, v, v)
-            }
-            spp == 2 -> {
-                val v = datos[off].toInt() and 0xFF
-                Color.rgb(v, v, v)
-            }
-            spp == 4 -> Color.argb(
-                datos[off + 3].toInt() and 0xFF,
-                datos[off].toInt() and 0xFF, datos[off + 1].toInt() and 0xFF, datos[off + 2].toInt() and 0xFF
-            )
-            else -> Color.rgb(datos[off].toInt() and 0xFF, datos[off + 1].toInt() and 0xFF, datos[off + 2].toInt() and 0xFF)
+        val high = if (bytes == 2 && buf.order() == ByteOrder.LITTLE_ENDIAN) 1 else 0
+        fun colorDe(datos: ByteArray, off: Int): Int {
+            fun value(channel: Int) = datos[off+channel*bytes+high].toInt() and 255
+            val gray = channels < 3
+            val r = if (photometric == 0L) 255-value(0) else value(0)
+            val g = if (gray) r else value(1)
+            val b = if (gray) r else value(2)
+            val a = if (alpha && (channels == 2 || channels == 4)) value(channels-1) else 255
+            return (a shl 24) or (r shl 16) or (g shl 8) or b
         }
 
         /** Primera coordenada >= inicio que cae en la rejilla de muestreo (múltiplo de [factor]). */
@@ -434,7 +396,7 @@ object GeoTiffReader {
             val tilesAcross = (width + tileWidth - 1) / tileWidth
             val tilesDown   = (height + tileLength - 1) / tileLength
             val stride = tileWidth * spp
-            val esperado = tileWidth * tileLength * spp
+            require(tileWidth in 1..DIM_MAXIMA && tileLength in 1..DIM_MAXIMA)
 
             var progAnt = -1
             for (ty in 0 until tilesDown) {
@@ -452,12 +414,13 @@ object GeoTiffReader {
                     if (primeraCol >= x0 + cols) continue // se salta el tile completo
 
                     val idx = ty * tilesAcross + tx
-                    if (idx >= tileOffsets.size) continue
+                    require(idx < tileOffsets.size && idx < tileByteCounts.size) { "Mosaico TIFF incompleto" }
                     val off = tileOffsets[idx].toInt()
                     val len = tileByteCounts[idx].toInt()
+                    require(len in 1..67108864 && off in 0..buf.limit()-len) { "Bloque TIFF inválido" }
                     val raw = ByteArray(len)
                     buf.position(off); buf.get(raw)
-                    val decodificado = descomprimir(raw, esperado)
+                    val decodificado = descomprimir(raw, stride, tileLength)
 
                     var yAbs = primeraFila
                     while (yAbs < y0 + filas) {
@@ -479,7 +442,7 @@ object GeoTiffReader {
                 }
             }
         } else {
-            val rowsPerStrip = ifd[278]?.let { readLongArray(buf, it)[0].toInt() } ?: height
+            val rowsPerStrip = ifd[278]?.let { readLongArray(buf, it)[0].coerceAtMost(height.toLong()).toInt() } ?: height
             val stripOffsets = readLongArray(buf, ifd[273] ?: throw GeoTiffUnsupportedException("TIFF sin StripOffsets"))
             val stripByteCounts = readLongArray(buf, ifd[279] ?: throw GeoTiffUnsupportedException("TIFF sin StripByteCounts"))
             val stride = width * spp
@@ -496,9 +459,10 @@ object GeoTiffReader {
 
                 val off = stripOffsets[s].toInt()
                 val len = stripByteCounts[s].toInt()
+                require(len in 1..67108864 && off in 0..buf.limit()-len) { "Bloque TIFF inválido" }
                 val raw = ByteArray(len)
                 buf.position(off); buf.get(raw)
-                val decodificado = descomprimir(raw, filas * stride)
+                val decodificado = descomprimir(raw, stride, filas)
 
                 var yAbs = primeraFila
                 while (yAbs < y0 + filas) {
@@ -529,6 +493,7 @@ object GeoTiffReader {
         val out = ByteArrayOutputStream(esperado)
         var i = 0
         while (i < data.size) {
+            require(out.size() <= esperado)
             val n = data[i].toInt(); i++
             when {
                 n in 0..127 -> {
@@ -558,6 +523,7 @@ object GeoTiffReader {
             if (n == 0) {
                 if (inflater.needsInput() || inflater.needsDictionary()) break
             } else {
+                require(out.size()+n <= esperado)
                 out.write(buffer, 0, n)
             }
         }
@@ -568,8 +534,8 @@ object GeoTiffReader {
     private const val LZW_CLEAR = 256
     private const val LZW_EOI   = 257
 
-    private fun lzwDecode(data: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream(data.size * 3)
+    private fun lzwDecode(data: ByteArray, esperado: Int): ByteArray {
+        val out = ByteArrayOutputStream(esperado)
         var bitPos = 0
 
         fun leerBits(n: Int): Int {
@@ -606,8 +572,9 @@ object GeoTiffReader {
                 code == dictionary.size && previo != null -> previo + previo[0]
                 else -> throw GeoTiffUnsupportedException("Secuencia LZW inválida")
             }
+            require(out.size()+entrada.size <= esperado)
             out.write(entrada)
-            if (previo != null) dictionary.add(previo + entrada[0])
+            if (previo != null && dictionary.size < 4096) dictionary.add(previo + entrada[0])
             previo = entrada
 
             // TIFF LZW usa "early change": el ancho sube un código antes que en LZW/GIF

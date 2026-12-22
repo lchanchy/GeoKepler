@@ -95,7 +95,7 @@ fun SplashScreen(onFinished: () -> Unit) {
         }
 
         Text(
-            text     = "v1.0.0",
+            text     = "v${com.act.geomapper.BuildConfig.VERSION_NAME}",
             fontSize = 11.sp,
             color    = Color.White.copy(alpha = 0.3f),
             modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 24.dp)

@@ -8,7 +8,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [ProyectoEntity::class, PredioEntity::class, SyncQueueEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -26,6 +26,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "geomapper.db"
                 )
+                .addMigrations(MedidasWgs84)
                 .addCallback(DefaultProjectCallback)
                 .build().also { instance = it }
             }
@@ -47,5 +48,23 @@ private object DefaultProjectCallback : RoomDatabase.Callback() {
             VALUES
                 (1, 'Sin proyecto', '', $now, 0.0, '', '')
         """.trimIndent())
+    }
+}
+
+object MedidasWgs84 : androidx.room.migration.Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        val servicio = com.act.geomapper.data.geometry.GeometryService()
+        db.query("SELECT id, geometryWKT FROM predios ORDER BY id").use { filas ->
+            while (filas.moveToNext()) {
+                val (area, longitud) = runCatching {
+                    val g = servicio.wktAGeometria(filas.getString(1))
+                    servicio.calcularAreaM2(g) / 10000.0 to servicio.longitud(g)
+                }.getOrNull() ?: continue
+                if (area.isFinite() && longitud.isFinite()) {
+                    db.execSQL("UPDATE predios SET area=?, perimetro=? WHERE id=?",
+                        arrayOf(area, longitud, filas.getLong(0)))
+                }
+            }
+        }
     }
 }

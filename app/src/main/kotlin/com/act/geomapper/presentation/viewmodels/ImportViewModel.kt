@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
 data class ImportState(
+    val pdfOptions: List<com.act.geomapper.data.geopdf.PdfMap> = emptyList(),
+    val pdfUri: Uri? = null,
     val preview        : List<EntidadImportada> = emptyList(),
     val procesando     : Boolean                = false,
     val guardadas      : Int                    = 0,
@@ -31,17 +33,30 @@ class ImportViewModel(
     private val _state = MutableStateFlow(ImportState())
     val state: StateFlow<ImportState> = _state.asStateFlow()
 
-    private val _geoPdfData    = MutableStateFlow<GeoPdfData?>(null)
-    val geoPdfData: StateFlow<GeoPdfData?> = _geoPdfData.asStateFlow()
+    private val _rasters = MutableStateFlow<List<GeoPdfData>>(emptyList())
+    val rasters = _rasters.asStateFlow()
 
-    private val _geoPdfVisible = MutableStateFlow(true)
-    val geoPdfVisible: StateFlow<Boolean> = _geoPdfVisible.asStateFlow()
+    private fun addRaster(data: GeoPdfData) {
+        val limit = Runtime.getRuntime().maxMemory() / 3
+        _rasters.update { current ->
+            require(current.sumOf { it.bitmap.allocationByteCount.toLong() } + data.bitmap.allocationByteCount <= limit) {
+                "Memoria insuficiente. Cierra un mapa ráster antes de abrir otro."
+            }
+            current + data
+        }
+    }
 
-    fun toggleGeoPdfVisible() { _geoPdfVisible.value = !_geoPdfVisible.value }
+    fun toggleRaster(data: GeoPdfData) = _rasters.update { list ->
+        list.map { if (it.bitmap === data.bitmap) it.copy(visible = !it.visible) else it }
+    }
+    fun closeRaster(data: GeoPdfData) = _rasters.update { list -> list.filterNot { it.bitmap === data.bitmap } }
 
     fun parsearArchivo(context: Context, uri: Uri) {
         val mime   = context.contentResolver.getType(uri) ?: ""
-        val nombre = uri.lastPathSegment?.lowercase() ?: ""
+        val nombre = runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull()?.lowercase() ?: uri.lastPathSegment?.lowercase().orEmpty()
         if (nombre.endsWith(".pdf") || mime.contains("pdf")) {
             cargarGeoPdf(context, uri)
             return
@@ -53,25 +68,33 @@ class ImportViewModel(
         _state.update { it.copy(procesando = true, preview = emptyList(), error = null) }
         viewModelScope.launch {
             runCatching {
-                ImportService(context).importar(uri)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { ImportService(context).importar(uri) }
             }.onSuccess { lista ->
-                _state.update { it.copy(preview = lista, procesando = false) }
+                _state.update { it.copy(preview = lista, procesando = false,
+                    error = if (lista.isEmpty()) "El archivo no contiene entidades compatibles." else null) }
             }.onFailure { e ->
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 _state.update { it.copy(error = e.message, procesando = false) }
             }
         }
     }
 
-    fun cargarGeoPdf(context: Context, uri: Uri) {
-        _state.update { it.copy(procesando = true, error = null) }
+    fun cargarGeoPdf(context: Context, uri: Uri, selected: com.act.geomapper.data.geopdf.PdfMap? = null) {
+        _state.value = ImportState(procesando = true)
         viewModelScope.launch {
-            runCatching { GeoPdfImporter(context).importar(uri) }
-                .onSuccess { data ->
-                    if (data != null) _geoPdfData.value = data
-                    else _state.update { it.copy(error = "No se pudo leer el GeoPDF (falta la georreferenciación /GPTS o la página no se pudo renderizar).") }
-                    _state.update { it.copy(procesando = false) }
+            try {
+                val importer = GeoPdfImporter(context)
+                val maps = selected?.let { listOf(it) } ?: importer.maps(uri)
+                if (maps.size > 1) {
+                    _state.value = ImportState(pdfOptions = maps, pdfUri = uri)
+                } else {
+                    addRaster(importer.render(uri, maps.single()))
+                    _state.value = ImportState()
                 }
-                .onFailure { e -> _state.update { it.copy(procesando = false, error = e.message ?: "Error al importar el GeoPDF") } }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _state.value = ImportState(error = e.message ?: "Error al leer el GeoPDF")
+            }
         }
     }
 
@@ -79,51 +102,43 @@ class ImportViewModel(
         _state.update { it.copy(procesando = true, error = null, progresoRaster = 0) }
         viewModelScope.launch {
             runCatching {
-                com.act.geomapper.data.geotiff.GeoTiffImporter(context).importar(uri) { pct ->
+                addRaster(com.act.geomapper.data.geotiff.GeoTiffImporter(context).importar(uri) { pct ->
                     _state.update { it.copy(progresoRaster = pct) }
-                }
+                })
             }
-                .onSuccess { data ->
-                    _geoPdfData.value = data
+                .onSuccess {
                     _state.update { it.copy(procesando = false, progresoRaster = null) }
                 }
                 .onFailure { e -> _state.update { it.copy(procesando = false, progresoRaster = null, error = e.message ?: "Error al importar el GeoTIFF") } }
         }
     }
 
-    fun cerrarGeoPdf() { _geoPdfData.value = null; _geoPdfVisible.value = true }
 
-    fun confirmarImportacion(proyectoId: Long) {
+    suspend fun confirmarImportacion(proyectoId: Long) {
         val entidades = _state.value.preview
-        if (entidades.isEmpty()) return
-        _state.update { it.copy(procesando = true) }
-        viewModelScope.launch {
-            var guardadas = 0
-            var minX = Double.MAX_VALUE; var maxX = -Double.MAX_VALUE
-            var minY = Double.MAX_VALUE; var maxY = -Double.MAX_VALUE
-            entidades.forEach { e ->
-                runCatching {
-                    val geom     = geometryService.wktAGeometria(e.wkt)
-                    val area     = geometryService.calcularAreaHa(e.wkt)
-                    val perimetro = geometryService.calcularPerimetroM(e.wkt)
-                    val env = geom.envelopeInternal
-                    if (env.minX < minX) minX = env.minX
-                    if (env.maxX > maxX) maxX = env.maxX
-                    if (env.minY < minY) minY = env.minY
-                    if (env.maxY > maxY) maxY = env.maxY
-                    guardarPredio(Predio(
-                        proyectoId  = proyectoId,
-                        nombre      = e.nombre,
-                        geometry    = geom,
-                        area        = area,
-                        perimetro   = perimetro
-                    ))
-                    guardadas++
+        require(entidades.isNotEmpty() && !_state.value.procesando)
+        _state.update { it.copy(procesando = true, error = null) }
+        try {
+            val bbox = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val bounds = org.locationtech.jts.geom.Envelope()
+                val medidas = GeometryService()
+                val rows = entidades.map { e ->
+                    val geom = org.locationtech.jts.io.WKTReader().read(e.wkt)
+                    bounds.expandToInclude(geom.envelopeInternal)
+                    Predio(proyectoId = proyectoId, nombre = e.nombre, geometry = geom,
+                        propietario = e.propiedades["propietario"].orEmpty(),
+                        observaciones = e.propiedades["observaciones"].orEmpty(),
+                        tipo = com.act.geomapper.domain.models.TipoPredio.entries.firstOrNull { it.name == e.propiedades["tipo"] }
+                            ?: com.act.geomapper.domain.models.TipoPredio.RURAL,
+                        area = medidas.calcularAreaM2(geom) / 10000.0,
+                        perimetro = medidas.calcularPerimetroM(e.wkt))
                 }
+                guardarPredio.insertarLote(rows)
+                ZoomBounds(norte = bounds.maxY, sur = bounds.minY, este = bounds.maxX, oeste = bounds.minX)
             }
-            val bbox = if (guardadas > 0 && minX <= maxX)
-                ZoomBounds(norte = maxY, sur = minY, este = maxX, oeste = minX) else null
-            _state.update { it.copy(procesando = false, guardadas = guardadas, preview = emptyList(), bboxImportado = bbox) }
+            _state.value = ImportState(guardadas = entidades.size, bboxImportado = bbox)
+        } finally {
+            _state.update { it.copy(procesando = false) }
         }
     }
 

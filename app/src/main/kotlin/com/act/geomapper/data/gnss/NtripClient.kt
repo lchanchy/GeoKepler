@@ -3,7 +3,8 @@ package com.act.geomapper.data.gnss
 import android.util.Base64
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import java.io.IOException
+import java.io.*
+import java.net.InetSocketAddress
 import java.net.Socket
 
 sealed class NtripEstado {
@@ -39,150 +40,154 @@ class NtripClient(private val gnssDevice: IGnssDevice) {
     val velocidadKbs: StateFlow<Float> = _velocidadKbs.asStateFlow()
 
     private var conexionJob: Job? = null
+    private var sesion: Sesion? = null
 
-    fun conectar(config: NtripConfig) {
-        conexionJob?.cancel()
+    @Synchronized fun conectar(config: NtripConfig) {
+        desconectar()
+        val mount = config.mountpoint.trim().trimStart('/')
+        if (!gnssDevice.conectado || config.puerto !in 1..65535 || mount.isEmpty() ||
+            config.host.isBlank() || (config.host + mount).any { it <= ' ' }) {
+            _estado.value = NtripEstado.Error("Conecta el receptor y revisa servidor, puerto y mountpoint.")
+            return
+        }
+        val actual = Sesion()
+        sesion = actual
+        _estado.value = NtripEstado.Conectando
         conexionJob = scope.launch {
-            var intentos = 0
-            while (isActive && intentos < MAX_REINTENTOS) {
-                _estado.value = NtripEstado.Conectando
-                var socket: Socket? = null
+            var fallos = 0
+            while (isActive) {
                 try {
-                    socket = Socket(config.host, config.puerto)
-                    socket.soTimeout = 15_000
-
-                    // Request NTRIP v1 — Ntrip-Version evita interceptación por proxies HTTP
-                    val usuario = config.usuario.trim()
-                    val contrasena = config.contrasena.trim()
-                    val credencial = if (usuario.isNotBlank()) {
-                        Base64.encodeToString(
-                            "$usuario:$contrasena".toByteArray(Charsets.UTF_8),
-                            Base64.NO_WRAP
-                        )
-                    } else null
-
-                    val request = buildString {
-                        append("GET /${config.mountpoint} HTTP/1.0\r\n")
-                        append("Host: ${config.host}:${config.puerto}\r\n")
-                        append("Ntrip-Version: Ntrip/1.0\r\n")
-                        append("User-Agent: $USER_AGENT\r\n")
-                        credencial?.let { append("Authorization: Basic $it\r\n") }
-                        append("Connection: close\r\n")
-                        append("\r\n")
-                    }
-                    val rawIn = socket.inputStream
-                    socket.outputStream.write(request.toByteArray(Charsets.US_ASCII))
-                    socket.outputStream.flush()
-
-                    // Leer cabeceras HTTP byte a byte hasta \r\n\r\n (no pierde datos RTCM)
-                    val header = StringBuilder()
-                    var state  = 0
-                    while (state < 4) {
-                        val b = rawIn.read()
-                        if (b == -1) throw IOException("Conexión cerrada en cabeceras")
-                        header.append(b.toChar())
-                        state = when {
-                            b == '\r'.code -> if (state == 0 || state == 2) state + 1 else 1
-                            b == '\n'.code -> if (state == 1 || state == 3) state + 1 else 0
-                            else           -> 0
+                    Socket().use { socket ->
+                        actual.registrar(socket)
+                        socket.connect(InetSocketAddress(config.host, config.puerto), 10000)
+                        socket.soTimeout = 15000
+                        val out = socket.getOutputStream()
+                        val request = buildString {
+                            append("GET /$mount HTTP/1.0\r\nHost: ${config.host}:${config.puerto}\r\n")
+                            append("User-Agent: $USER_AGENT\r\n")
+                            if (config.usuario.isNotBlank()) {
+                                val auth = "${config.usuario.trim()}:${config.contrasena}".toByteArray()
+                                append("Authorization: Basic ${Base64.encodeToString(auth, Base64.NO_WRAP)}\r\n")
+                            }
+                            append("Connection: close\r\n\r\n")
+                        }
+                        out.write(request.toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        val input = socket.getInputStream().buffered()
+                        val chunks = cabecera(input)
+                        socket.soTimeout = 30000
+                        coroutineScope {
+                            val gga = launch {
+                                try {
+                                    while (isActive) {
+                                        val fix = gnssDevice.fixActual.value?.takeIf { it.vigente() }
+                                        if (fix != null && gnssDevice.conectado) {
+                                            out.write((fix.gga + "\r\n").toByteArray(Charsets.US_ASCII))
+                                            out.flush()
+                                            delay(10000)
+                                        } else delay(250)
+                                    }
+                                } catch (e: IOException) {
+                                    socket.close()
+                                    throw e
+                                }
+                            }
+                            try {
+                                val buffer = ByteArray(BUFFER_SIZE)
+                                var pendiente = 0L
+                                var inicio = android.os.SystemClock.elapsedRealtime()
+                                var bytes = 0L
+                                var primero = true
+                                while (isActive) {
+                                    if (chunks && pendiente == 0L) {
+                                        pendiente = linea(input).substringBefore(';').trim().toLongOrNull(16) ?: throw IOException("Bloque NTRIP inválido")
+                                        if (pendiente <= 0) throw EOFException("Fin de datos NTRIP")
+                                    }
+                                    val n = input.read(buffer, 0, if (chunks) minOf(pendiente, buffer.size.toLong()).toInt() else buffer.size)
+                                    if (n < 0) throw EOFException("El caster cerró la conexión")
+                                    if (primero && buffer[0].toInt() != 0xD3.toByte().toInt()) throw IllegalArgumentException("Se esperaba RTCM 3. Revisa el mountpoint.")
+                                    primero = false
+                                    ensureActive()
+                                    gnssDevice.enviarDatos(buffer.copyOf(n))
+                                    synchronized(this@NtripClient) {
+                                        if (sesion !== actual) throw CancellationException()
+                                        _estado.value = NtripEstado.Conectado(config.host, mount)
+                                        _bytesRecibidos.value += n
+                                        bytes += n
+                                        val ahora = android.os.SystemClock.elapsedRealtime()
+                                        if (ahora - inicio >= 1000) {
+                                            _velocidadKbs.value = bytes * 1000f / 1024 / (ahora - inicio)
+                                            bytes = 0
+                                            inicio = ahora
+                                            fallos = 0
+                                        }
+                                    }
+                                    if (chunks) {
+                                        pendiente -= n
+                                        if (pendiente == 0L && linea(input).isNotEmpty()) throw IOException("Bloque incompleto")
+                                    }
+                                }
+                            } finally { gga.cancel() }
                         }
                     }
-                    val respuesta = header.toString()
-                    val primeraLinea = respuesta.lines().firstOrNull() ?: ""
-                    when {
-                        respuesta.contains("200") || respuesta.startsWith("ICY") -> { /* OK */ }
-                        primeraLinea.contains("401") ->
-                            throw IOException("Credenciales incorrectas (401 Unauthorized). Verifique usuario y contraseña.")
-                        primeraLinea.contains("404") ->
-                            throw IOException("Mountpoint no encontrado (404). Verifique el nombre del mountpoint.")
-                        else ->
-                            throw IOException("NTRIP error: ${primeraLinea.take(80)}")
-                    }
-
-                    // Enviar GGA al caster si hay fix disponible (necesario para VRS)
-                    gnssDevice.fixActual.value?.let { fix ->
-                        val gga = generarGGA(fix)
-                        runCatching {
-                            socket.outputStream.write(gga.toByteArray(Charsets.US_ASCII))
-                            socket.outputStream.flush()
-                        }
-                    }
-
-                    // Conectado — resetear timeout para stream continuo
-                    socket.soTimeout = 30_000
-                    _estado.value = NtripEstado.Conectado(config.host, config.mountpoint)
-                    _bytesRecibidos.value = 0L
-                    _velocidadKbs.value   = 0f
-                    intentos = 0
-
-                    // Leer stream RTCM, reenviar al receptor BT y contabilizar stats
-                    val buffer             = ByteArray(BUFFER_SIZE)
-                    var ultimaTs           = System.currentTimeMillis()
-                    var bytesEnVentana     = 0L
-                    while (isActive) {
-                        val n = rawIn.read(buffer)
-                        if (n <= 0) break
-                        gnssDevice.enviarDatos(buffer.copyOf(n))
-                        _bytesRecibidos.value += n
-                        bytesEnVentana += n
-                        val ahora = System.currentTimeMillis()
-                        if (ahora - ultimaTs >= 1000L) {
-                            _velocidadKbs.value = bytesEnVentana / 1024f / ((ahora - ultimaTs) / 1000f)
-                            bytesEnVentana = 0L
-                            ultimaTs       = ahora
-                        }
-                    }
-
                 } catch (e: Exception) {
-                    if (!isActive) break
-                    intentos++
-                    if (intentos >= MAX_REINTENTOS) {
-                        _estado.value = NtripEstado.Error(e.message ?: "Error NTRIP")
-                        break
+                    synchronized(this@NtripClient) {
+                        if (sesion !== actual) return@launch
+                        _velocidadKbs.value = 0f
+                        if (++fallos >= MAX_REINTENTOS || e is IllegalArgumentException) {
+                            _estado.value = NtripEstado.Error(e.message ?: "Error NTRIP")
+                            return@launch
+                        }
+                        _estado.value = NtripEstado.Conectando
                     }
                     delay(RECONEXION_DELAY_MS)
-                } finally {
-                    runCatching { socket?.close() }
                 }
-            }
-            if (_estado.value is NtripEstado.Conectando) {
-                _estado.value = NtripEstado.Desconectado
             }
         }
     }
 
-    fun desconectar() {
+    private fun linea(input: InputStream): String {
+        val texto = StringBuilder()
+        while (texto.length < 4096) {
+            val b = input.read()
+            if (b < 0) throw EOFException("Respuesta NTRIP incompleta")
+            if (b == 10) return texto.toString().trimEnd('\r')
+            texto.append(b.toChar())
+        }
+        throw IOException("Cabecera demasiado larga")
+    }
+
+    private fun cabecera(input: BufferedInputStream): Boolean {
+        val estado = linea(input).split(' ')
+        val tipo = estado.first()
+        when (estado.getOrNull(1)) {
+            "401", "403" -> throw IllegalArgumentException("Acceso NTRIP denegado. Revisa usuario y contraseña.")
+            "404" -> throw IllegalArgumentException("Mountpoint no encontrado")
+            "200" -> require(tipo in listOf("ICY","HTTP/1.0","HTTP/1.1")) { "El caster no entregó correcciones. Revisa el mountpoint." }
+            else -> throw IOException("Respuesta NTRIP inválida")
+        }
+        if (tipo == "ICY") return false
+        var chunks = false
+        repeat(64) {
+            val campo = linea(input).lowercase()
+            if (campo.isEmpty()) return chunks
+            require(!campo.contains("sourcetable") && !campo.contains("text/")) { "Revisa el mountpoint NTRIP" }
+            if (campo.startsWith("transfer-encoding:") && campo.contains("chunked")) chunks = true
+        }
+        throw IOException("Demasiadas cabeceras")
+    }
+
+    @Synchronized fun desconectar() {
+        sesion?.cancelar()
+        sesion = null
         conexionJob?.cancel()
-        conexionJob         = null
-        _estado.value       = NtripEstado.Desconectado
+        _estado.value = NtripEstado.Desconectado
         _bytesRecibidos.value = 0L
-        _velocidadKbs.value   = 0f
+        _velocidadKbs.value = 0f
     }
 
     fun release() {
         desconectar()
         scope.cancel()
-    }
-
-    // GGA mínimo para enviar posición al caster VRS
-    private fun generarGGA(fix: GnssFix): String {
-        val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC"))
-        val hora = "%02d%02d%05.2f".format(
-            cal.get(java.util.Calendar.HOUR_OF_DAY),
-            cal.get(java.util.Calendar.MINUTE),
-            cal.get(java.util.Calendar.SECOND).toDouble()
-        )
-        val latAbs = Math.abs(fix.latitud)
-        val latMin = (latAbs - latAbs.toInt()) * 60.0
-        val lonAbs = Math.abs(fix.longitud)
-        val lonMin = (lonAbs - lonAbs.toInt()) * 60.0
-        val cuerpo = "GPGGA,$hora,%02d%08.5f,%s,%03d%08.5f,%s,%d,%02d,%.1f,%.1f,M,0.0,M,,".format(
-            latAbs.toInt(), latMin, if (fix.latitud >= 0) "N" else "S",
-            lonAbs.toInt(), lonMin, if (fix.longitud >= 0) "E" else "W",
-            fix.calidad, fix.satelites, fix.hdop, fix.altitud
-        )
-        var cs = 0
-        cuerpo.forEach { cs = cs xor it.code }
-        return "\$$cuerpo*%02X\r\n".format(cs)
     }
 }

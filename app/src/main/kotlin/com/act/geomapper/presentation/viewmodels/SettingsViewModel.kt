@@ -17,6 +17,8 @@ class SettingsViewModel(
     fun setAreaUnit(unit: AreaUnit)          = viewModelScope.launch { repo.setAreaUnit(unit) }
     fun setLanguage(lang: AppLanguage)       = viewModelScope.launch { repo.setLanguage(lang) }
     fun setDarkMode(dark: Boolean)           = viewModelScope.launch { repo.setDarkMode(dark) }
+    fun setCelular(gps: com.act.geomapper.data.gps.OpcionesGps) = viewModelScope.launch { repo.setCelular(gps) }
+    fun setTopografia(t: com.act.geomapper.data.settings.Topografia) = viewModelScope.launch { repo.setTopografia(t) }
     fun setCoordFormat(fmt: CoordFormat)         = viewModelScope.launch { repo.setCoordFormat(fmt) }
     fun setRellenoPoligonos(valor: Boolean)      = viewModelScope.launch { repo.setRellenoPoligonos(valor) }
 }

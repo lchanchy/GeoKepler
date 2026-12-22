@@ -54,6 +54,7 @@ val VerdeTeal   = Color(0xFF00838F)
 @Composable
 fun HeaderCard(
     estadoGps            : EstadoGps,
+    calidadGnss          : Int? = null,
     estadoBt             : BtGnssEstado             = BtGnssEstado.Desconectado,
     estadoWifi           : WifiGnssEstado            = WifiGnssEstado.Desconectado,
     estadoNtrip          : NtripEstado               = NtripEstado.Desconectado,
@@ -106,7 +107,7 @@ fun HeaderCard(
         else                       -> Color(0xFFEF5350)
     }
 
-    // Chip GNSS externo: verde RTK cuando BT/WiFi+NTRIP activos
+    // La calidad procede de GGA.
     val btConectado    = estadoBt   is BtGnssEstado.Conectado
     val wifiConectado  = estadoWifi is WifiGnssEstado.Conectado
     val wifiConectando = estadoWifi == WifiGnssEstado.Conectando
@@ -115,8 +116,11 @@ fun HeaderCard(
     val gnssConectando  = estadoBt   == BtGnssEstado.Conectando || ntripConectando || wifiConectando
 
     val (colorGnss, textoGnss, iconGnss) = when {
-        (btConectado || wifiConectado) && ntripConectado ->
-            Triple(Color(0xFF2E7D32), "RTK·ON", Icons.Default.SatelliteAlt)
+        (btConectado || wifiConectado) && calidadGnss == null ->
+            Triple(Color(0xFFE65100), "Sin fix", Icons.Default.SatelliteAlt)
+        calidadGnss == 4 -> Triple(Color(0xFF2E7D32), "RTK fijo", Icons.Default.SatelliteAlt)
+        calidadGnss == 5 -> Triple(Color(0xFFE65100), "Flotante", Icons.Default.SatelliteAlt)
+        estadoBt is BtGnssEstado.Error -> Triple(Color(0xFFB71C1C), "BT·ERR", Icons.Default.BluetoothDisabled)
         wifiConectado ->
             Triple(Color(0xFF00C853), "WiFi·ON", Icons.Default.Wifi)
         wifiConectando ->
@@ -258,6 +262,11 @@ fun HeaderCard(
             HorizontalDivider(color = VerdeActivo.copy(0.3f), thickness = 1.dp)
             Spacer(Modifier.height(10.dp))
 
+            proyectoNombre?.let {
+                Text(it, color = contentColor, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 6.dp))
+            }
             val acciones = listOf(
                 Triple(Icons.Default.FolderOpen,   strings.proyectos, onProyectos),
                 Triple(Icons.Default.Layers,        strings.capas,     onCapas),
@@ -410,6 +419,7 @@ private fun BtTab(
             LoggerControles(estadoLogger, ultimoArchivo, onIniciarGrabacion, onDetenerGrabacion, onCompartirGrabacion)
         }
         else -> {
+            if (estado != BtGnssEstado.Desconectado) OutlinedButton(onClick = onDesconectar) { Text(s.desconectar) }
             if (dispositivos.isEmpty()) {
                 Text(
                     s.sinReceptoresBt,
@@ -431,9 +441,9 @@ private fun BtTab(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Icon(Icons.Default.Bluetooth, null, tint = Color(0xFF42A5F5), modifier = Modifier.size(18.dp))
                                 Column {
-                                    Text(device.name ?: s.dispositivoGenerico, color = Color.White,
+                                    Text(runCatching { device.name }.getOrNull() ?: s.dispositivoGenerico, color = Color.White,
                                         fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(device.address, color = Color.White.copy(0.5f), fontSize = 10.sp)
+                                    Text(runCatching { device.address }.getOrDefault(""), color = Color.White.copy(0.5f), fontSize = 10.sp)
                                 }
                             }
                         }
@@ -503,7 +513,7 @@ private fun WifiTab(
             Spacer(Modifier.height(8.dp))
             LoggerControles(estadoLogger, ultimoArchivo, onIniciarGrabacion, onDetenerGrabacion, onCompartirGrabacion)
         }
-        is WifiGnssEstado.Error -> {
+        is WifiGnssEstado.Error, WifiGnssEstado.Conectando -> {
             Button(
                 onClick  = { onDesconectar() },
                 colors   = ButtonDefaults.buttonColors(containerColor = Color(0xFF546E7A)),
@@ -511,7 +521,7 @@ private fun WifiTab(
             ) {
                 Icon(Icons.Default.WifiOff, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(s.limpiarError)
+                Text(s.desconectar)
             }
         }
         else -> {
@@ -563,7 +573,7 @@ private fun WifiTab(
                         onConectar(ip.trim(), p)
                     }
                 },
-                enabled  = ip.trim().isNotBlank() && puerto.trim().toIntOrNull() != null && estado != WifiGnssEstado.Conectando,
+                enabled  = ip.trim().isNotBlank() && (puerto.trim().toIntOrNull() ?: 0) in 1..65535 && estado != WifiGnssEstado.Conectando,
                 colors   = ButtonDefaults.buttonColors(containerColor = Color(0xFF00838F)),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -774,7 +784,7 @@ private fun NtripTab(
             Button(
                 onClick  = {
                     val h = host.trim(); val m = mount.trim()
-                    val u = user.trim(); val p = pass.trim()
+                    val u = user.trim(); val p = pass
                     prefs.edit()
                         .putString("host",   h)
                         .putString("puerto", puerto.trim())
@@ -785,7 +795,7 @@ private fun NtripTab(
                     onConectar(NtripConfig(h, puerto.trim().toIntOrNull() ?: 2101, m, u, p))
                     onDismiss()
                 },
-                enabled  = estado !is NtripEstado.Conectado && host.isNotBlank() && mount.isNotBlank(),
+                enabled  = estado !is NtripEstado.Conectado && estado !is NtripEstado.Conectando && (puerto.trim().toIntOrNull() ?: 0) in 1..65535 && host.isNotBlank() && mount.isNotBlank(),
                 colors   = ButtonDefaults.buttonColors(containerColor = Color(0xFF1B5E20)),
                 modifier = Modifier.weight(1f)
             ) {
@@ -793,7 +803,7 @@ private fun NtripTab(
             }
             Button(
                 onClick  = { onDesconectar(); onDismiss() },
-                enabled  = estado is NtripEstado.Conectado,
+                enabled  = estado is NtripEstado.Conectado || estado is NtripEstado.Conectando,
                 colors   = ButtonDefaults.buttonColors(containerColor = Color(0xFF37474F)),
                 modifier = Modifier.weight(1f)
             ) {

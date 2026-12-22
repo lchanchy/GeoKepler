@@ -5,7 +5,16 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ProyectoDao {
-    @Query("SELECT * FROM proyectos ORDER BY fechaCreacion DESC")
+    @Query("""
+        SELECT p.id, p.nombre, p.descripcion, p.fechaCreacion,
+               COALESCE(SUM(e.area), 0.0) AS totalArea,
+               p.municipio, p.departamento
+        FROM proyectos AS p
+        LEFT JOIN predios AS e ON e.proyectoId = p.id
+        GROUP BY p.id, p.nombre, p.descripcion, p.fechaCreacion,
+                 p.municipio, p.departamento
+        ORDER BY p.fechaCreacion DESC, p.id DESC
+    """)
     fun observarTodos(): Flow<List<ProyectoEntity>>
 
     @Query("SELECT * FROM proyectos WHERE id = :id")
@@ -26,6 +35,23 @@ interface ProyectoDao {
 
 @Dao
 interface PredioDao {
+    @Query("UPDATE predios SET proyectoId = :destino WHERE id = :id AND proyectoId = :origen")
+    suspend fun mover(id: Long, origen: Long, destino: Long): Int
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertarLote(entidades: List<PredioEntity>)
+
+    @Transaction
+    suspend fun reemplazarPoligono(id: Long, proyecto: Long, wkt: String, partes: List<PredioEntity>) {
+        val base = obtenerPorId(id)
+        check(base != null && base.proyectoId == proyecto && base.geometryWKT == wkt) {
+            "El polígono cambió o ya fue dividido. Vuelve a seleccionarlo."
+        }
+        require(partes.size >= 2 && partes.all { it.id == 0L && it.proyectoId == proyecto })
+        insertarLote(partes)
+        eliminar(base)
+    }
+
     @Query("SELECT * FROM predios WHERE proyectoId = :proyectoId ORDER BY fechaCaptura DESC")
     fun observarPorProyecto(proyectoId: Long): Flow<List<PredioEntity>>
 

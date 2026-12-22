@@ -31,11 +31,8 @@ class GeoTiffImporter(private val context: Context) {
 
         GeoPdfData(
             nombre = nombre,
-            bitmap = resultado.bitmap,
-            norte  = resultado.norte,
-            sur    = resultado.sur,
-            este   = resultado.este,
-            oeste  = resultado.oeste
+            bitmap = android.graphics.Bitmap.createBitmap(resultado.pixels, resultado.width, resultado.height, android.graphics.Bitmap.Config.ARGB_8888),
+            corners = resultado.corners
         )
     }
 

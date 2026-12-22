@@ -14,6 +14,7 @@ val keystoreProperties = Properties().apply {
 }
 
 android {
+    sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("build/gis-fixtures"))
     namespace  = "com.act.geomapper"
     compileSdk = 35
 
@@ -21,8 +22,8 @@ android {
         applicationId         = "com.act.geomapper"
         minSdk                = 26
         targetSdk             = 35
-        versionCode           = 1
-        versionName           = "1.0.0"
+        versionCode           = 3
+        versionName           = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -66,6 +67,8 @@ android {
 }
 
 dependencies {
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     // ── Compose BOM (gestiona versiones de todas las libs Compose) ──────────
     val composeBom = platform(libs.compose.bom)
     implementation(composeBom)
@@ -104,6 +107,8 @@ dependencies {
     implementation(libs.osmdroid)
     implementation(libs.slf4j.android)
     implementation(libs.jts.core)
+    implementation("org.locationtech.proj4j:proj4j:1.3.0")
+    implementation("net.sf.geographiclib:GeographicLib-Java:2.0")
 
     // ── Imagen (logo splash) ─────────────────────────────────────────────────
     implementation(libs.coil.compose)
@@ -115,4 +120,5 @@ dependencies {
     // ── Test ─────────────────────────────────────────────────────────────────
     testImplementation(libs.junit)
     androidTestImplementation(libs.junit.ext)
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }

@@ -144,11 +144,11 @@ fun ListaProyectosSheet(
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(proy.nombre, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                    Text("${proy.nombre} · #${proy.id}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                     Text(
                                         "%.2f ha · %s".format(
                                             proy.totalArea,
-                                            SimpleDateFormat("dd/MM/yy", Locale.getDefault()).format(Date(proy.fechaCreacion * 1000))
+                                            if (proy.fechaCreacion > 0) SimpleDateFormat("dd/MM/yy", Locale.getDefault()).format(Date(proy.fechaCreacion * 1000)) else "—"
                                         ),
                                         color = Color.White.copy(0.5f), fontSize = 11.sp
                                     )
@@ -159,7 +159,7 @@ fun ListaProyectosSheet(
                                 IconButton(onClick = { onExportar(proy); onDismiss() }, modifier = Modifier.size(28.dp)) {
                                     Icon(Icons.Default.Share, null, tint = Color(0xFF00838F), modifier = Modifier.size(16.dp))
                                 }
-                                IconButton(onClick = { onEliminar(proy.id) }, modifier = Modifier.size(28.dp)) {
+                                if (proy.id != 1L) IconButton(onClick = { onEliminar(proy.id) }, modifier = Modifier.size(28.dp)) {
                                     Icon(Icons.Default.Delete, null, tint = Color(0xFFEF5350), modifier = Modifier.size(16.dp))
                                 }
                             }
@@ -182,3 +182,39 @@ private fun sheetTextFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedLabelColor  = Color.White.copy(0.5f),
     cursorColor          = Color.White
 )
+
+@Composable
+fun DestinoProyectoDialog(
+    titulo: String, proyectos: List<Proyecto>, activo: Long?, ocupado: Boolean,
+    onCancelar: () -> Unit, onConfirmar: (Proyecto) -> Unit
+) {
+    var destino by remember { mutableStateOf(activo) }
+    val elegido = proyectos.firstOrNull { it.id == destino }
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text(titulo) },
+        text = {
+            Column {
+                Text("Proyecto de destino")
+                LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                    items(proyectos, key = { it.id }) { p ->
+                        Row(Modifier.fillMaxWidth().clickable(enabled = !ocupado) { destino = p.id }
+                            .padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = destino == p.id, onClick = null, enabled = !ocupado)
+                            Spacer(Modifier.width(8.dp))
+                            Text("${p.nombre} · #${p.id}" + if (p.id == activo) " (activo)" else "")
+                        }
+                    }
+                }
+                if (proyectos.isEmpty()) Text("Crea otro proyecto antes de mover la entidad.")
+                if (ocupado) LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+        },
+        confirmButton = {
+            Button(enabled = elegido != null && !ocupado, onClick = { elegido?.let(onConfirmar) }) {
+                Text("Confirmar")
+            }
+        },
+        dismissButton = { TextButton(enabled = !ocupado, onClick = onCancelar) { Text("Cancelar") } }
+    )
+}

@@ -1,5 +1,6 @@
 package com.act.geomapper.presentation.screens
 
+import com.act.geomapper.data.geometry.GeometryService.Companion.distanciaMetros
 import android.content.Context
 import android.graphics.*
 import android.graphics.Color as AColor
@@ -73,14 +74,12 @@ private val GrisVia         = AColor.argb(100, 120, 120, 120)
 fun ParcelacionScreen(
     vm            : ParcelacionViewModel,
     poligonos     : List<Predio>,
-    proyectoId    : Long,
     basemapActual : Basemap = Basemap.OSM,
     predioInicial : Predio? = null,
     estadoGps     : com.act.geomapper.domain.models.EstadoGps = com.act.geomapper.domain.models.EstadoGps(),
     areaUnit      : com.act.geomapper.data.settings.AreaUnit     = com.act.geomapper.data.settings.AreaUnit.HECTARES,
     distanceUnit  : com.act.geomapper.data.settings.DistanceUnit = com.act.geomapper.data.settings.DistanceUnit.METERS,
-    geoPdfData    : GeoPdfData?                                  = null,
-    geoPdfVisible : Boolean                                      = true,
+    rasters: List<GeoPdfData> = emptyList(),
     onBack        : () -> Unit
 ) {
     val state  by vm.state.collectAsStateWithLifecycle()
@@ -158,6 +157,7 @@ fun ParcelacionScreen(
 
     // Auto-seleccionar polígono lanzado desde Capas y hacer zoom
     LaunchedEffect(predioInicial) {
+        vm.reiniciar()
         predioInicial?.let { predio ->
             vm.seleccionarPoligono(predio)
             val c = predio.geometry.centroid.coordinate
@@ -172,15 +172,17 @@ fun ParcelacionScreen(
         mapView.invalidate()
     }
 
-    LaunchedEffect(geoPdfData, geoPdfVisible) {
+    LaunchedEffect(rasters) {
         mapView.overlays.removeAll { it is GeoPdfOverlay }
-        if (geoPdfData != null && geoPdfVisible) mapView.overlays.add(0, GeoPdfOverlay(geoPdfData))
+        rasters.asReversed().filter { it.visible }.forEach { mapView.overlays.add(0, GeoPdfOverlay(it)) }
         mapView.invalidate()
     }
 
     // Centrar y dibujar polígono al seleccionar, cambiar relleno o togglear etiquetas
-    LaunchedEffect(state.predioBase, conRelleno, mostrarEtiquetaArea, mostrarEtiquetaDist) {
-        state.predioBase?.let { predio ->
+    LaunchedEffect(state.predioBase, state.pendienteGuardar, conRelleno, mostrarEtiquetaArea, mostrarEtiquetaDist) {
+        mapView.overlays.removeAll { it is PoligonoBasePolygon || (it is Marker && it.id in setOf(TAG_DIST_LABEL, TAG_AREA_LABEL_PARC)) }
+        mapView.invalidate()
+        state.predioBase?.takeUnless { state.pendienteGuardar }?.let { predio ->
             dibujarPoligonoBase(mapView, predio, state.segmentos, state.areaHa, conRelleno,
                 areaUnit, distanceUnit, mostrarEtiquetaArea, mostrarEtiquetaDist)
             val centroid = predio.geometry.centroid.coordinate
@@ -257,7 +259,7 @@ fun ParcelacionScreen(
         ParcelacionHeader(
             titulo    = titulo,
             subtitulo = state.predioBase?.nombre ?: s.sinPoligono,
-            onBack    = onBack,
+            onBack    = { if (!state.procesando) onBack() },
             modifier  = Modifier.align(Alignment.TopCenter)
         )
 
@@ -410,14 +412,16 @@ fun ParcelacionScreen(
         }
 
         // ── Barra inferior: herramientas o confirmar resultado ───────────
-        if (state.pendienteGuardar) {
+        if (state.procesando) {
+            CircularProgressIndicator(Modifier.align(Alignment.Center))
+        } else if (state.pendienteGuardar) {
             Column(
                 modifier              = Modifier.align(Alignment.BottomCenter),
                 verticalArrangement   = Arrangement.Bottom,
                 horizontalAlignment   = Alignment.CenterHorizontally
             ) {
                 // Selector de subparcela para corte sucesivo (solo en resultado de 2 piezas)
-                if (state.subparcelas.size == 2) {
+                if (state.subparcelas.size == 2 && !state.esVia) {
                     Row(
                         modifier              = Modifier
                             .fillMaxWidth()
@@ -466,9 +470,9 @@ fun ParcelacionScreen(
                 onVia            = { vm.setAnchoVia(10.0); vm.iniciarVia() },
                 onSubdividir     = vm::iniciarSubdivision,
                 onToggleRelleno  = { conRelleno = !conRelleno },
-                onFinalizarCorte       = { vm.finalizarCorte(state.predioBase?.nombre ?: s.corte, proyectoId) },
-                onFinalizarVia         = { vm.finalizarVia(proyectoId, state.predioBase?.nombre ?: s.via) },
-                onFinalizarSubdivision = { vm.finalizarSubdivision(proyectoId, state.predioBase?.nombre ?: s.parcelaDefault) },
+                onFinalizarCorte       = { vm.finalizarCorte(state.predioBase?.nombre ?: s.corte) },
+                onFinalizarVia         = { vm.finalizarVia(state.predioBase?.nombre ?: s.via) },
+                onFinalizarSubdivision = { vm.finalizarSubdivision(state.predioBase?.nombre ?: s.parcelaDefault) },
                 puntosLinea            = state.puntosLinea.size,
                 modifier         = Modifier.align(Alignment.BottomCenter)
             )
@@ -480,7 +484,7 @@ fun ParcelacionScreen(
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 90.dp, start = 16.dp, end = 16.dp),
                 action   = { TextButton(onClick = vm::limpiarError) { Text(s.ok) } }
             ) { Text(err) }
-            LaunchedEffect(err) { vm.limpiarError() }
+            LaunchedEffect(err) { kotlinx.coroutines.delay(5000); vm.limpiarError() }
         }
     }
 
@@ -497,8 +501,7 @@ fun ParcelacionScreen(
     if (mostrarSelectorPoligono) {
         SelectorPoligonoDialog(
             poligonos    = poligonos.filter {
-                it.geometry.geometryType != "Point" &&
-                it.geometry.geometryType != "LineString"
+                it.geometry is org.locationtech.jts.geom.Polygon
             },
             onSeleccionar = { vm.seleccionarPoligono(it) },
             onDismiss     = { mostrarSelectorPoligono = false }
@@ -767,12 +770,12 @@ private fun SubdivisionCompactCard(
 
                         // Estimado parcelas
                         if (valor.isNotBlank() && tipo != TipoSubdivision.PARTES_IGUALES) {
-                            valor.toDoubleOrNull()?.takeIf { it > 0 }?.let { v ->
+                            valor.replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }?.let { v ->
                                 val n = when (tipo) {
                                     TipoSubdivision.POR_AREA -> {
                                         val nFull    = (areaHa / v).toInt()
                                         val residual = areaHa - nFull * v
-                                        (nFull + if (residual > 0.001) 1 else 0).coerceAtLeast(2).toString()
+                                        (nFull + if (residual > 1e-8) 1 else 0).coerceAtLeast(1).toString()
                                     }
                                     else -> "~"
                                 }
@@ -780,9 +783,16 @@ private fun SubdivisionCompactCard(
                             }
                         }
 
+                        Text(
+                            if (tipo == TipoSubdivision.FRENTE_OBJETIVO)
+                                "Inicia el eje sobre el lado que será el frente, lejos de las esquinas. Los cortes seguirán la dirección del eje; el frente sobrante queda como residual."
+                            else
+                                "Los cortes serán paralelos al eje trazado. Las superficies se calculan con la misma medición de área de la app.",
+                            color = Color(0xFF0D2B4E), fontSize = 11.sp
+                        )
                         Button(
-                            onClick        = { onAplicar(tipo, valor.toDoubleOrNull() ?: 2.0) },
-                            enabled        = valor.isNotBlank() && !procesando,
+                            onClick        = { valor.replace(',', '.').toDoubleOrNull()?.let { onAplicar(tipo, it) } },
+                            enabled        = valor.replace(',', '.').toDoubleOrNull()?.let { it.isFinite() && it > 0 } == true && !procesando,
                             modifier       = Modifier.fillMaxWidth(),
                             shape          = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(vertical = 8.dp),
@@ -1194,15 +1204,6 @@ private const val TAG_CONTEXTO        = "contexto"
 private const val TAG_CONTEXTO_LBL    = "contextoLbl"
 private const val TAG_REF_POINT       = "refPoint"    // puntos de referencia en Parcelación
 
-/** Distancia haversine simplificada en metros para snap (sin necesitar GeometryService) */
-private fun distM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-    val dLat = Math.toRadians(lat2 - lat1)
-    val dLon = Math.toRadians(lon2 - lon1)
-    val a    = kotlin.math.sin(dLat / 2).pow(2) +
-               kotlin.math.cos(Math.toRadians(lat1)) * kotlin.math.cos(Math.toRadians(lat2)) *
-               kotlin.math.sin(dLon / 2).pow(2)
-    return 6_371_000.0 * 2 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1 - a))
-}
 
 /**
  * Si el centro del mapa está a menos de [umbralM] metros de algún punto de referencia
@@ -1219,7 +1220,7 @@ private fun snapAPunto(
     for (p in predios) {
         if (p.geometry.geometryType != "Point") continue
         val c = p.geometry.coordinates.firstOrNull() ?: continue
-        val d = distM(lat, lon, c.y, c.x)
+        val d = distanciaMetros(lat, lon, c.y, c.x)
         if (d < mejorDist) { mejorDist = d; resultado = Pair(c.y, c.x) }
     }
     return resultado
@@ -1260,13 +1261,12 @@ private fun crearChipArea(context: Context, texto: String): android.graphics.dra
     return android.graphics.drawable.BitmapDrawable(context.resources, bmp)
 }
 
-/** Haversine en metros (para lados sin segmento pre-calculado) */
-private fun haversineParcM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-    val R    = 6_371_000.0
-    val dLat = Math.toRadians(lat2 - lat1); val dLon = Math.toRadians(lon2 - lon1)
-    val sl   = Math.sin(dLat / 2); val slo = Math.sin(dLon / 2)
-    val a    = sl * sl + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * slo * slo
-    return R * 2 * Math.asin(Math.sqrt(a))
+
+private fun Polygon.dibujarAnillos(g: org.locationtech.jts.geom.Polygon) {
+    points = g.exteriorRing.coordinates.map { GeoPoint(it.y, it.x) }
+    setHoles((0 until g.numInteriorRing).map { i ->
+        g.getInteriorRingN(i).coordinates.map { GeoPoint(it.y, it.x) }
+    })
 }
 
 private fun dibujarPoligonoBase(
@@ -1284,12 +1284,12 @@ private fun dibujarPoligonoBase(
     mapView.overlays.removeAll { it is Marker  && (it as Marker).id in setOf(TAG_DIST_LABEL, TAG_AREA_LABEL_PARC) }
 
     val centroid = predio.geometry.centroid.coordinate
-    val coords   = predio.geometry.coordinates.map { GeoPoint(it.y, it.x) }
+
 
     // Polígono naranja (sin title → no muestra texto flotante en el mapa)
     PoligonoBasePolygon(mapView).apply {
         infoWindow               = null
-        points                   = coords
+        dibujarAnillos(predio.geometry as org.locationtech.jts.geom.Polygon)
         outlinePaint.color       = NaranjaPoligono
         outlinePaint.strokeWidth = 6f
         fillPaint.color          = if (conRelleno) AmarilloRelleno else AColor.TRANSPARENT
@@ -1320,21 +1320,18 @@ private fun dibujarPoligonoBase(
 
     // ── Etiquetas de DISTANCIA por lado (zoom ≥ 15, chip naranja) ────────────
     if (mostrarDist) {
-        val rawCoords = predio.geometry.coordinates
-        for (i in 0 until rawCoords.size - 1) {
-            val c1 = rawCoords[i]; val c2 = rawCoords[i + 1]
-            val seg   = segmentos.getOrNull(i)
-            val distM = seg?.distanciaMetros ?: haversineParcM(c1.y, c1.x, c2.y, c2.x)
+        for (seg in segmentos) {
+            val distM = seg.distanciaMetros
             if (distM < 0.5) continue
             val texto = when (distanceUnit) {
                 com.act.geomapper.data.settings.DistanceUnit.KILOMETERS ->
                     "%.2f km".format(distM / 1000.0)
                 else ->
                     if (distM >= 1000) "%.2f km".format(distM / 1000.0)
-                    else "%.1f m".format(distM)
+                    else "%.2f m".format(distM)
             }
-            val midLat = (c1.y + c2.y) / 2 + (centroid.y - (c1.y + c2.y) / 2) * 0.30
-            val midLon = (c1.x + c2.x) / 2 + (centroid.x - (c1.x + c2.x) / 2) * 0.30
+            val midLat = seg.latMedio + (centroid.y - seg.latMedio) * 0.30
+            val midLon = seg.lonMedio + (centroid.x - seg.lonMedio) * 0.30
             ParcMinZoomMarker(mapView, 15.0).apply {
                 id       = TAG_DIST_LABEL
                 position = GeoPoint(midLat, midLon)
@@ -1394,11 +1391,11 @@ private fun dibujarSubparcelas(
         runCatching {
             val geom     = reader.read(wkt)
             val centroid = geom.centroid.coordinate
-            val coords   = geom.coordinates.map { GeoPoint(it.y, it.x) }
 
-            SubparcelaPolygon(mapView).apply {
+
+            for (i in 0 until geom.numGeometries) SubparcelaPolygon(mapView).apply {
                 infoWindow               = null
-                points                   = coords
+                dibujarAnillos(geom.getGeometryN(i) as org.locationtech.jts.geom.Polygon)
                 outlinePaint.color       = NaranjaPoligono
                 outlinePaint.strokeWidth = 3f
                 fillPaint.color          = AColor.argb(60, 255, 255, 0)
@@ -1407,7 +1404,7 @@ private fun dibujarSubparcelas(
 
             // ── Etiqueta de ÁREA en el centroide ──────────────────────────
             if (conEtiquetasArea) {
-                val areaM2 = geom.area * 111_320.0 * (111_320.0 * Math.cos(Math.toRadians(4.0)))
+                val areaM2 = com.act.geomapper.data.geometry.GeometryService().calcularAreaM2(geom)
                 val areaHa = areaM2 / 10_000.0
                 val textoArea = "%.2f".format(when (areaUnit) {
                     com.act.geomapper.data.settings.AreaUnit.SQUARE_METERS     -> areaM2
@@ -1429,17 +1426,15 @@ private fun dibujarSubparcelas(
 
             // ── Etiquetas de DISTANCIA por lado ───────────────────────────
             if (conEtiquetasDist) {
-                val raw = geom.coordinates
-                for (i in 0 until raw.size - 1) {
-                    val c1 = raw[i]; val c2 = raw[i + 1]
-                    val distM = haversineParcM(c1.y, c1.x, c2.y, c2.x)
+                for (seg in com.act.geomapper.data.geometry.GeometryService().calcularDistanciasPorLado(wkt)) {
+                    val distM = seg.distanciaMetros
                     if (distM < 0.5) continue
                     val texto = when (distanceUnit) {
                         com.act.geomapper.data.settings.DistanceUnit.KILOMETERS -> "%.2f km".format(distM / 1000.0)
-                        else -> if (distM >= 1000) "%.2f km".format(distM / 1000.0) else "%.1f m".format(distM)
+                        else -> if (distM >= 1000) "%.2f km".format(distM / 1000.0) else "%.2f m".format(distM)
                     }
-                    val midLat = (c1.y + c2.y) / 2 + (centroid.y - (c1.y + c2.y) / 2) * 0.30
-                    val midLon = (c1.x + c2.x) / 2 + (centroid.x - (c1.x + c2.x) / 2) * 0.30
+                    val midLat = seg.latMedio + (centroid.y - seg.latMedio) * 0.30
+                    val midLon = seg.lonMedio + (centroid.x - seg.lonMedio) * 0.30
                     ParcMinZoomMarker(mapView, 15.0).apply {
                         id       = TAG_SUBPARCELA_LBL
                         position = GeoPoint(midLat, midLon)
@@ -1471,16 +1466,16 @@ private fun dibujarPoligonosContexto(
 
     // Pasada 1: Polígonos (capa inferior)
     poligonos.forEach { predio ->
-        if (predio.geometry.geometryType in listOf("Point", "LineString")) return@forEach
+        if (predio.geometry !is org.locationtech.jts.geom.Polygon || predio.id == predioBaseId) return@forEach
         runCatching {
             val wkt      = org.locationtech.jts.io.WKTWriter().write(predio.geometry)
             val geom     = reader.read(wkt)
-            val coords   = geom.coordinates.map { GeoPoint(it.y, it.x) }
+
             val centroid = geom.centroid.coordinate
             val esSel    = predio.id == predioBaseId
             ContextoPolygon(mapView).apply {
                 infoWindow               = null
-                points                   = coords
+                dibujarAnillos(geom as org.locationtech.jts.geom.Polygon)
                 outlinePaint.color       = if (esSel) AColor.parseColor("#FF6D00")
                                           else AColor.argb(200, 255, 109, 0)
                 outlinePaint.strokeWidth = if (esSel) 6f else 3f
@@ -1489,7 +1484,7 @@ private fun dibujarPoligonosContexto(
                 mapView.overlays.add(0, this)
             }
             if (!esSel) {
-                val areaM2 = geom.area * 111_320.0 * (111_320.0 * Math.cos(Math.toRadians(centroid.y)))
+                val areaM2 = com.act.geomapper.data.geometry.GeometryService().calcularAreaM2(geom)
                 val areaHa = areaM2 / 10_000.0
                 val textoArea = "%.2f".format(when (areaUnit) {
                     com.act.geomapper.data.settings.AreaUnit.SQUARE_METERS     -> areaM2

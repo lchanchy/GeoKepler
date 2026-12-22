@@ -1,5 +1,7 @@
 package com.act.geomapper.presentation.screens
 
+import androidx.compose.foundation.background
+
 import android.content.Context
 import android.graphics.Color as AColor
 import android.graphics.Paint as APaint
@@ -56,6 +58,10 @@ import com.act.geomapper.presentation.overlay.VertexEditOverlay
 import com.act.geomapper.presentation.overlay.crearPuntoDot
 import com.act.geomapper.ui.theme.rememberWindowInfo
 import android.media.AudioManager
+import com.act.geomapper.data.geometry.*
+import com.act.geomapper.data.gnss.avisoReplanteo
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import android.media.ToneGenerator
 import androidx.compose.foundation.layout.navigationBarsPadding
 import kotlinx.coroutines.launch
@@ -68,11 +74,9 @@ fun MapScreen(
     predios         : List<com.act.geomapper.domain.models.Predio> = emptyList(),
     ocultos         : Set<Long>                   = emptySet(),
     redrawVersion   : Int                         = 0,
-    geoPdfData      : GeoPdfData?                 = null,
-    geoPdfVisible   : Boolean                     = true,
+    rasters: List<GeoPdfData> = emptyList(),
     gnssFixMerged   : GnssFix?                    = null,
-    btConectado     : Boolean                     = false,
-    wifiConectado   : Boolean                     = false,
+    externoSeleccionado: Boolean = false,
     onGuardarEdicion        : (Long, org.locationtech.jts.geom.Geometry) -> Unit = { _, _ -> },
     descargasOffline        : List<com.act.geomapper.data.offline.DescargaOffline> = emptyList(),
     dibujandoAreaDescarga   : Boolean                                            = false,
@@ -82,6 +86,11 @@ fun MapScreen(
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val epsg = settings.topografia.epsg
+    val proyeccion = remember(epsg) { com.act.geomapper.data.settings.Proyeccion(epsg) }
+    val origenNavegacion = if (externoSeleccionado) gnssFixMerged?.let {
+        PuntoGps(it.latitud, it.longitud, it.altitud, timestamp = it.timestamp)
+    } else uiState.estadoGps.puntoActual
     val azimut  = rememberAzimut()
     val win     = rememberWindowInfo()
     val s       = com.act.geomapper.ui.theme.LocalStrings.current
@@ -118,8 +127,8 @@ fun MapScreen(
 
     // Centrar en ubicación actual la primera vez que llega un fix GPS
     var centradoInicial by remember { mutableStateOf(false) }
-    LaunchedEffect(uiState.estadoGps.puntoActual) {
-        if (!centradoInicial && uiState.estadoGps.puntoActual != null) {
+    LaunchedEffect(origenNavegacion) {
+        if (!centradoInicial && origenNavegacion != null) {
             centradoInicial = true
             viewModel.centrarEnUbicacion()
         }
@@ -196,17 +205,17 @@ fun MapScreen(
         mapView.invalidate()
     }
 
-    LaunchedEffect(geoPdfData, geoPdfVisible) {
+    LaunchedEffect(rasters) {
         mapView.overlays.removeAll { it is GeoPdfOverlay }
-        if (geoPdfData != null && geoPdfVisible) mapView.overlays.add(0, GeoPdfOverlay(geoPdfData))
+        rasters.asReversed().filter { it.visible }.forEach { mapView.overlays.add(0, GeoPdfOverlay(it)) }
         mapView.invalidate()
     }
 
     // Al importar un ráster (GeoPDF / GeoTIFF), centrar y ajustar el zoom a su extensión
     // para que sea visible aunque esté lejos de la vista actual. Clave: geoPdfData (no la
     // visibilidad) — solo se dispara cuando llega un ráster nuevo, no al mostrar/ocultar.
-    LaunchedEffect(geoPdfData) {
-        geoPdfData?.let { d ->
+    LaunchedEffect(rasters.lastOrNull()?.bitmap) {
+        rasters.lastOrNull()?.let { d ->
             runCatching {
                 val bbox = org.osmdroid.util.BoundingBox(d.norte, d.este, d.sur, d.oeste)
                 mapView.zoomToBoundingBox(bbox, true, 48)
@@ -280,10 +289,10 @@ fun MapScreen(
     // Centrar en GPS al pedirlo
     LaunchedEffect(uiState.centrarEnGps) {
         if (uiState.centrarEnGps) {
-            uiState.estadoGps.puntoActual?.let {
+            (uiState.centroSolicitado ?: origenNavegacion)?.let {
                 mapView.controller.animateTo(GeoPoint(it.latitud, it.longitud))
-                viewModel.centradoConsumido()
             }
+            viewModel.centradoConsumido()
         }
     }
 
@@ -292,16 +301,15 @@ fun MapScreen(
         dibujarBorrador(mapView, uiState)
     }
 
-    val wktWriter = remember { org.locationtech.jts.io.WKTWriter() }
 
     // redrawVersion es un Int (primitivo, siempre estable para Compose). Cada vez que
     // predios cambia en MapaApp se incrementa, garantizando que este LaunchedEffect se
     // reinicia sin depender de si Compose decide recomponer MapScreen o no.
-    // NOTA: no usamos entidadesWkt como fuente — las entidades se auto-guardan a DB
-    // inmediatamente, así que predios es siempre la fuente de verdad (incluso vacío).
-    LaunchedEffect(redrawVersion, ocultos,
+    LaunchedEffect(redrawVersion, predios.firstOrNull()?.proyectoId, ocultos,
                    settings.rellenoPoligonos, settings.areaUnit, settings.distanceUnit) {
-        val pares = predios.filter { it.id !in ocultos }.map { p -> p to wktWriter.write(p.geometry) }
+        val pares = predios.filter { it.id !in ocultos }.flatMap { p ->
+            p.partesMapa().mapIndexed { index, parte -> p.takeIf { index == 0 } to parte }
+        }
         dibujarEntidadesGuardadas(mapView, pares, settings.rellenoPoligonos, settings.areaUnit, settings.distanceUnit)
         // Las entidades usan add(0,...) y empujan el TilesOverlay a índices altos (encima).
         // Lo reposicionamos al fondo (índice 0) para que quede debajo de las entidades.
@@ -334,17 +342,46 @@ fun MapScreen(
     }
 
     // Posición de alta precisión: GNSS externo RTK si conectado, GPS interno si no
-    val externalGnssOk = (btConectado || wifiConectado) && gnssFixMerged != null
-    val origenNavegacion = if (externalGnssOk && gnssFixMerged != null)
-        com.act.geomapper.domain.models.PuntoGps(gnssFixMerged.latitud, gnssFixMerged.longitud)
-    else uiState.estadoGps.puntoActual
+
 
     // Overlay de navegación: línea recta posición→destino, usa RTK si disponible
-    LaunchedEffect(origenNavegacion, uiState.navegacionDestino) {
-        dibujarNavegacion(mapView, origenNavegacion, uiState.navegacionDestino)
-    }
+
 
     // DirectionOverlay: punto azul con flecha de heading
+    var verRelieve by remember { mutableStateOf(false) }
+    if (verRelieve) RelieveDialog(mapView.mapCenter.latitude, mapView.mapCenter.longitude) { verRelieve=false }
+    val limiteGps = settings.celular.limite
+    val estabilidad = remember(externoSeleccionado, limiteGps) { com.act.geomapper.data.gps.EstabilidadGps() }
+    val circulo = remember(mapView) {
+        Polygon(mapView).apply {
+            infoWindow = null
+            outlinePaint.strokeWidth = 2f
+            outlinePaint.color = AColor.rgb(45,155,255)
+            fillPaint.color = AColor.argb(45,45,155,255)
+        }
+    }
+    var estadoCelular by remember { mutableStateOf("") }
+    var verRadio by remember { mutableStateOf(true) }
+    val lectura = uiState.estadoGps.puntoActual.takeUnless { externoSeleccionado }
+    LaunchedEffect(lectura,limiteGps,externoSeleccionado) {
+        estadoCelular = ""
+        if (lectura != null) {
+            val vigencia = 3000L - (System.currentTimeMillis()-lectura.timestamp)
+            if (vigencia in 1..3000 && lectura.precision.isFinite() && lectura.precision > 0) {
+                estadoCelular = estabilidad.evaluar(lectura,limiteGps)
+                kotlinx.coroutines.delay(vigencia)
+                estadoCelular = ""
+            }
+        }
+    }
+    DisposableEffect(lectura,estadoCelular,verRadio) {
+        if (lectura != null && estadoCelular.isNotEmpty() && verRadio) {
+            circulo.points = Polygon.pointsAsCircle(GeoPoint(lectura.latitud,lectura.longitud),lectura.precision.toDouble())
+            mapView.overlays.add(circulo)
+            mapView.invalidate()
+        }
+        onDispose { mapView.overlays.remove(circulo); mapView.invalidate() }
+    }
     val dirOverlay = remember { DirectionOverlay() }
     LaunchedEffect(Unit) {
         if (!mapView.overlays.contains(dirOverlay))
@@ -352,20 +389,14 @@ fun MapScreen(
     }
     // Actualizar posición y azimut — usa posición RTK cuando está disponible
     LaunchedEffect(origenNavegacion, azimut) {
+        if (origenNavegacion == null) { dirOverlay.geoPoint = null; mapView.invalidate() }
         origenNavegacion?.let {
             dirOverlay.geoPoint  = org.osmdroid.util.GeoPoint(it.latitud, it.longitud)
             dirOverlay.azimutDeg = azimut
             mapView.invalidate()
         }
     }
-    LaunchedEffect(uiState.centrarEnGps) {
-        if (uiState.centrarEnGps) {
-            uiState.estadoGps.puntoActual?.let {
-                mapView.controller.animateTo(org.osmdroid.util.GeoPoint(it.latitud, it.longitud))
-            }
-            viewModel.centradoConsumido()
-        }
-    }
+
 
     // Zoom a la extensión de entidades recién importadas (shapefile, GeoJSON, KML…)
     LaunchedEffect(uiState.zoomBounds) {
@@ -395,6 +426,26 @@ fun MapScreen(
                 .statusBarsPadding()
                 .padding(top = win.northArrowPad, end = 10.dp)
         )
+
+        if (!dibujandoAreaDescarga && uiState.editingPredio == null) {
+            Column(Modifier.align(Alignment.TopStart).statusBarsPadding()
+                .padding(start=10.dp,top=win.northArrowPad),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                Surface(onClick={ verRelieve=true },color=Color(0xEB162B40),shape=RoundedCornerShape(12.dp)) {
+                    Text("Relieve 3D",color=Color.White,fontWeight=FontWeight.Bold,
+                        modifier=Modifier.padding(horizontal=14.dp,vertical=10.dp),fontSize=13.sp)
+                }
+                if (!externoSeleccionado && lectura!=null && estadoCelular.isNotEmpty()) {
+                    Surface(onClick={ verRadio=!verRadio },color=Color(0xEA102234),shape=RoundedCornerShape(10.dp)) {
+                        Column(Modifier.padding(horizontal=10.dp,vertical=6.dp)) {
+                            Text(estadoCelular,color=if (estadoCelular.startsWith("Estable")) Color(0xFF8CE6B1)
+                                else Color(0xFFFFDA95),fontSize=11.sp)
+                            Text(if (verRadio) "Radio %.1f m · Ocultar".format(lectura.precision)
+                                else "Mostrar radio GPS",color=Color(0xFFAAD9FF),fontSize=11.sp)
+                        }
+                    }
+                }
+            }
+        }
 
         // ── Botón "ir a mi ubicación" ─────────────────────────────────────
         FloatingActionButton(
@@ -447,6 +498,11 @@ fun MapScreen(
                     verticalAlignment     = Alignment.CenterVertically
                 ) {
                     Icon(Icons.Default.GpsFixed, null, tint = Color(0xFF81C784), modifier = Modifier.size(12.dp))
+                    if (epsg != 4326) {
+                        val xy = runCatching { proyeccion.proyectar(centroDiana.latitude,centroDiana.longitude) }.getOrNull()
+                        Text(if(xy == null) "Fuera de zona EPSG $epsg" else
+                            "$epsg · E %.3f  N %.3f".format(xy.x,xy.y),color=Color.White,fontSize=12.sp)
+                    } else {
                     Text(
                         formatCoord(centroDiana.latitude, settings.coordFormat, isLat = true),
                         color = Color.White, fontSize = win.textMd.sp, fontWeight = FontWeight.Medium
@@ -456,58 +512,20 @@ fun MapScreen(
                         formatCoord(centroDiana.longitude, settings.coordFormat, isLat = false),
                         color = Color(0xFF90CAF9), fontSize = win.textMd.sp, fontWeight = FontWeight.Medium
                     )
+                    }
                 }
             }
         }
 
         // ── Navegación / Replanteo ────────────────────────────────────────────
-        uiState.navegacionDestino?.let { destino ->
-
-            val posLat = origenNavegacion?.latitud
-            val posLon = origenNavegacion?.longitud
-
-            // Distancia y rumbo al destino
-            val navResult = if (posLat != null && posLon != null) {
-                FloatArray(2).also { r ->
-                    android.location.Location.distanceBetween(posLat, posLon, destino.latitud, destino.longitud, r)
-                }
-            } else null
-            val distMetros  = navResult?.get(0)
-            val rumboPunto  = navResult?.get(1) ?: 0f
-
-            // Umbral de llegada: 3 cm con GNSS externo RTK, 3 m con GPS interno
-            val umbral  = if (externalGnssOk) 0.03f else 3.0f
-            val llegada = distMetros != null && distMetros < umbral
-
-            // Sonido — una sola vez por transición false→true
-            var sonoAntes by remember { mutableStateOf(false) }
-            LaunchedEffect(llegada) {
-                if (llegada && !sonoAntes) {
-                    runCatching {
-                        ToneGenerator(AudioManager.STREAM_MUSIC, 100)
-                            .startTone(ToneGenerator.TONE_PROP_BEEP, 800)
-                    }
-                }
-                sonoAntes = llegada
-            }
-
-            // Chip de distancia — centrado sobre la barra de coordenadas, sin solapar captura
-            val distanciaTexto = when {
-                llegada             -> "¡Llegó!"
-                distMetros == null  -> "—"
-                else                -> distMetros.toDouble().toDisplayDistance(settings.distanceUnit)
-            }
-            // Sube sobre la barra de captura cuando está activa, si no queda sobre coords
-            val chipBot = if (uiState.modoCaptura != ModoCaptura.NINGUNO)
+        predios.firstOrNull { it.id == uiState.replanteoId }?.let { p ->
+            val bot = if (uiState.modoCaptura != ModoCaptura.NINGUNO)
                 win.captureBarBot + 60.dp else win.coordBarBot + 40.dp
-            NavegacionChip(
-                distancia = distanciaTexto,
-                onDetener = viewModel::detenerNavegacion,
-                modifier  = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = chipBot)
-            )
+            key(p.id) {
+                PanelReplanteo(p,origenNavegacion,mapView,externoSeleccionado,gnssFixMerged,
+                    settings,viewModel::detenerNavegacion,Modifier.align(Alignment.BottomCenter)
+                        .navigationBarsPadding().padding(bottom=bot))
+            }
         }
 
         // ── Chip de área resultado ────────────────────────────────────────
@@ -570,6 +588,15 @@ fun MapScreen(
         }
 
         // ── Error ─────────────────────────────────────────────────────────
+        uiState.progreso?.let { mensaje ->
+            Surface(Modifier.align(Alignment.Center),color=Color(0xEE12202B),shape=RoundedCornerShape(14.dp)) {
+                Column(Modifier.padding(14.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+                    Text(mensaje,color=Color.White)
+                    Text("Mantén el equipo quieto",color=Color.LightGray,fontSize=12.sp)
+                    TextButton(onClick=viewModel::cancelarMedicion) { Text("Cancelar medición",color=Color.White) }
+                }
+            }
+        }
         uiState.error?.let { err ->
             Snackbar(
                 modifier = Modifier
@@ -748,7 +775,7 @@ private fun dibujarBorrador(mapView: MapView, state: MapUiState) {
 // Pares (Predio?, wkt) — Predio puede ser null para entidades de sesión sin área
 private fun dibujarEntidadesGuardadas(
     mapView      : MapView,
-    entidades    : List<Pair<com.act.geomapper.domain.models.Predio?, String>>,
+    entidades    : List<Pair<com.act.geomapper.domain.models.Predio?, org.locationtech.jts.geom.Geometry>>,
     conRelleno   : Boolean,
     areaUnit     : com.act.geomapper.data.settings.AreaUnit,
     distanceUnit : com.act.geomapper.data.settings.DistanceUnit = com.act.geomapper.data.settings.DistanceUnit.METERS
@@ -765,23 +792,25 @@ private fun dibujarEntidadesGuardadas(
 
     // Z-order: polígonos (base) → líneas → puntos (encima).
     // add(0,x) inserta en el fondo; la última pasada queda arriba.
-    val reader = WKTReader()
-
     // Pasada 1: Polígonos (capa inferior)
-    entidades.forEach { (predio, wkt) ->
+    entidades.forEach { (predio, geom) ->
         runCatching {
-            val geom = reader.read(wkt)
-            if (geom.geometryType == "Point" || geom.geometryType == "LineString") return@runCatching
-            val coords   = geom.coordinates.map { GeoPoint(it.y, it.x) }
+            if (geom !is org.locationtech.jts.geom.Polygon && geom !is org.locationtech.jts.geom.MultiPolygon) return@runCatching
             val centroid = geom.centroid.coordinate
-            Polygon(mapView).apply {
-                title                    = TAG_GUARDADA
-                infoWindow               = null
-                points                   = coords
-                fillPaint.color          = if (conRelleno) AColor.argb(70, 255, 193, 7) else AColor.TRANSPARENT
-                outlinePaint.color       = AColor.parseColor("#E65100")
-                outlinePaint.strokeWidth = 3f
-                mapView.overlays.add(0, this)
+            repeat(geom.numGeometries) { i ->
+                val part = geom.getGeometryN(i) as org.locationtech.jts.geom.Polygon
+                Polygon(mapView).apply {
+                    title                    = TAG_GUARDADA
+                    infoWindow               = null
+                    points = part.exteriorRing.coordinates.map { GeoPoint(it.y, it.x) }
+                    setHoles(List(part.numInteriorRing) { j ->
+                        part.getInteriorRingN(j).coordinates.map { GeoPoint(it.y, it.x) }
+                    })
+                    fillPaint.color          = if (conRelleno) AColor.argb(70, 255, 193, 7) else AColor.TRANSPARENT
+                    outlinePaint.color       = AColor.parseColor("#E65100")
+                    outlinePaint.strokeWidth = 3f
+                    mapView.overlays.add(0, this)
+                }
             }
             val areaHa = predio?.area ?: 0.0
             if (areaHa > 0) {
@@ -808,9 +837,8 @@ private fun dibujarEntidadesGuardadas(
     }
 
     // Pasada 2: Líneas (capa intermedia)
-    entidades.forEach { (predio, wkt) ->
+    entidades.forEach { (predio, geom) ->
         runCatching {
-            val geom = reader.read(wkt)
             if (geom.geometryType != "LineString") return@runCatching
             Polyline(mapView).apply {
                 title                    = TAG_GUARDADA
@@ -846,9 +874,8 @@ private fun dibujarEntidadesGuardadas(
     }
 
     // Pasada 3: Puntos (capa superior)
-    entidades.forEach { (_, wkt) ->
+    entidades.forEach { (_, geom) ->
         runCatching {
-            val geom = reader.read(wkt)
             if (geom.geometryType != "Point") return@runCatching
             Marker(mapView).apply {
                 id         = TAG_GUARDADA
@@ -1089,6 +1116,14 @@ private fun reconstruirGeometria(
 
 private fun dibujarNavegacion(mapView: MapView, origen: com.act.geomapper.domain.models.PuntoGps?, destino: com.act.geomapper.domain.models.PuntoGps?) {
     mapView.overlays.removeAll { it is Polyline && it.title == TAG_NAVEGACION }
+    mapView.overlays.removeAll { it is Marker && it.id == TAG_NAVEGACION }
+    if (destino != null) Marker(mapView).apply {
+        id = TAG_NAVEGACION
+        position = GeoPoint(destino.latitud,destino.longitud)
+        setAnchor(Marker.ANCHOR_CENTER,Marker.ANCHOR_BOTTOM)
+        title = "Objetivo"
+        mapView.overlays.add(this)
+    }
     if (origen == null || destino == null) { mapView.invalidate(); return }
 
     Polyline(mapView).apply {
@@ -1107,19 +1142,135 @@ private fun dibujarNavegacion(mapView: MapView, origen: com.act.geomapper.domain
 }
 
 @Composable
-private fun NavegacionChip(distancia: String, onDetener: () -> Unit, modifier: Modifier = Modifier) {
-    GlassBox(shape = RoundedCornerShape(12.dp), modifier = modifier) {
-        Row(
-            modifier              = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment     = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(Icons.Default.Navigation, null, tint = Color(0xFF2196F3), modifier = Modifier.size(14.dp))
-            Text(distancia, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            IconButton(onClick = onDetener, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Default.Close, null, tint = Color(0xFFEF5350), modifier = Modifier.size(16.dp))
+private fun PanelReplanteo(
+    predio: com.act.geomapper.domain.models.Predio, origen: PuntoGps?, mapa: MapView,
+    externo: Boolean, fix: GnssFix?, settings: AppSettings, detener: () -> Unit,
+    modifier: Modifier
+) {
+    val partes = remember(predio.geometry) { ejesReplanteo(predio.geometry) }
+    if (partes.isEmpty()) return
+    var parte by remember(partes) { mutableIntStateOf(0) }
+    val eje = partes[parte]
+    var vertice by remember(partes) { mutableIntStateOf(0) }
+    var manual by remember(partes) { mutableStateOf<Estaca?>(null) }
+    var cercano by remember(partes) { mutableStateOf(false) }
+    var configurar by remember { mutableStateOf(false) }
+    var limite by remember { mutableStateOf<Double?>(null) }
+    val tolerancia = limite ?: if (externo) 0.03 else 3.0
+    val objetivo = if (cercano) origen?.let { eje.cercana(it) }
+        else manual ?: eje.estaca(eje.acumuladas[vertice])
+    val g = if (origen != null && objetivo != null) guia(origen,objetivo.punto) else null
+    val t = settings.topografia
+    val aviso = when {
+        origen == null -> if (externo) "Esperando posición externa" else "Sin posición GPS"
+        externo -> avisoReplanteo(fix,tolerancia,t)
+        t.soloFijo || t.maxH>0 || t.maxV>0 -> "Se requiere GNSS externo"
+        tolerancia < 0.1 -> "Se requiere GNSS externo con RTK fijo"
+        !origen.precision.isFinite() || origen.precision <= 0f || origen.precision > tolerancia -> "Precisión del teléfono insuficiente"
+        else -> null
+    }
+    val dentro = aviso == null && g != null && g.distancia <= tolerancia
+    LaunchedEffect(origen,objetivo) { dibujarNavegacion(mapa,origen,objetivo?.punto) }
+    DisposableEffect(mapa) { onDispose { dibujarNavegacion(mapa,null,null) } }
+    LaunchedEffect(dentro,eje,vertice,manual,cercano) {
+        if (dentro) {
+            val tono = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC,100) }.getOrNull()
+            try {
+                repeat(3) {
+                    tono?.startTone(ToneGenerator.TONE_PROP_BEEP,300)
+                    kotlinx.coroutines.delay(410)
+                }
+            } finally { tono?.release() }
+        }
+    }
+    fun mover(paso: Int) {
+        manual = null
+        cercano = false
+        vertice = (vertice + paso + eje.vertices.size) % eje.vertices.size
+    }
+    val etiqueta = when {
+        cercano -> "Pie más próximo"
+        manual != null -> "Progresiva"
+        eje.vertices.size==1 -> "Punto"
+        else -> "V${vertice+1}/${eje.vertices.size}"
+    }
+    val acento = if (dentro) Color(0xFF86EFAC) else Color(0xFF93C5FD)
+    Surface(modifier=modifier.padding(horizontal=12.dp).widthIn(max=370.dp),
+        shape=RoundedCornerShape(16.dp),color=Color(0xF212202B),contentColor=Color.White) {
+        Column(Modifier.padding(horizontal=12.dp,vertical=6.dp)) {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                Text(predio.nombre,modifier=Modifier.weight(1f),maxLines=1,
+                    overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis,fontSize=13.sp)
+                TextButton(onClick={ configurar=true }) { Text("Objetivo",color=acento) }
+                IconButton(onClick=detener) { Icon(Icons.Default.Close,"Terminar replanteo") }
+            }
+            Text(listOfNotNull(if(partes.size>1) eje.nombre else null,etiqueta,
+                if(eje.longitud>0 && objetivo!=null) "PK %.3f m".format(objetivo.progresiva) else null,
+                objetivo?.lateral?.takeIf { it!=0.0 }?.let { "%+.3f m".format(it) }).joinToString(" · "),fontSize=12.sp)
+            if(g!=null) {
+                Text(if (g.distancia < 0.1) "%.1f mm   ·   Az %.2f°".format(g.distancia*1000,g.azimut) else "%.3f m   ·   Az %.2f°".format(g.distancia,g.azimut),color=acento,
+                    fontWeight=FontWeight.Bold,fontSize=19.sp)
+                Text("N %+.3f m     E %+.3f m".format(g.norte,g.este),fontSize=14.sp)
+            }
+            Text(aviso ?: ((if(dentro) "¡Objetivo alcanzado!" else "Tolerancia") +
+                " %.3f m · ".format(tolerancia) + if(externo) "GNSS" else "GPS teléfono"),
+                color=if(aviso!=null) Color(0xFFFFCC80) else acento,fontSize=12.sp)
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
+                if (eje.vertices.size>1) TextButton(onClick={ mover(-1) }) { Text("Anterior",color=Color.White) }
+                TextButton(enabled=objetivo!=null,onClick={
+                    objetivo?.punto?.let { mapa.controller.animateTo(GeoPoint(it.latitud,it.longitud)) }
+                }) { Text("Centrar",color=acento) }
+                if (eje.vertices.size>1) TextButton(onClick={ mover(1) }) { Text("Siguiente",color=Color.White) }
             }
         }
+    }
+    if (configurar) {
+        var indice by remember { mutableIntStateOf(parte) }
+        val elegido = partes[indice]
+        var v by remember(indice) { mutableStateOf(if (indice==parte) (vertice+1).toString() else "1") }
+        var pk by remember(indice) { mutableStateOf(if (indice==parte) manual?.progresiva?.toString().orEmpty() else "") }
+        var offset by remember(indice) { mutableStateOf(if (indice==parte) manual?.lateral?.toString() ?: "0" else "0") }
+        var tol by remember { mutableStateOf(tolerancia.toString()) }
+        var seguir by remember(indice) { mutableStateOf(indice==parte && cercano) }
+        fun String.numero() = trim().replace(',','.').toDoubleOrNull() ?: Double.NaN
+        val num = (v.toIntOrNull() ?: 0)-1
+        val valido = tol.numero() in 0.001..1000.0 && (seguir ||
+            ((if (pk.isBlank()) num in elegido.vertices.indices else pk.numero() in 0.0..(elegido.longitud+0.0005))
+                && offset.numero() in -10000.0..10000.0))
+        AlertDialog(onDismissRequest={ configurar=false },title={ Text("Objetivo de replanteo") },
+            text={ Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                if (partes.size>1) Row(verticalAlignment=Alignment.CenterVertically) {
+                    IconButton(onClick={ indice=(indice+partes.size-1)%partes.size }) { Text("‹") }
+                    Text(elegido.nombre,Modifier.weight(1f))
+                    IconButton(onClick={ indice=(indice+1)%partes.size }) { Text("›") }
+                }
+                if (elegido.longitud>0) {
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        Checkbox(seguir,{ seguir=it })
+                        Text("Seguir el punto más cercano")
+                    }
+                    if (!seguir) {
+                        OutlinedTextField(v,{ v=it; pk="" },label={ Text("Vértice (1–${elegido.vertices.size})") },singleLine=true)
+                        OutlinedTextField(pk,{ pk=it },label={ Text("Progresiva 0–%.3f m".format(elegido.longitud)) },singleLine=true)
+                        Text("La progresiva sustituye al vértice. Se mide desde el inicio de la parte.",fontSize=12.sp)
+                        OutlinedTextField(offset,{ offset=it },label={ Text("Desplazamiento lateral (m)") },singleLine=true)
+                        Text("Derecha +, izquierda − según el orden de los vértices. En esquinas se usa el tramo saliente.",fontSize=12.sp)
+                    }
+                }
+                OutlinedTextField(tol,{ tol=it },label={ Text("Tolerancia en metros (mín. 0,001)") },singleLine=true)
+                Text("Tres pitidos al llegar. Para menos de 10 cm se exige RTK fijo y error horizontal GST dentro de tolerancia.",fontSize=12.sp)
+                if(!valido) Text("Revisa los valores y la longitud disponible.")
+            } },
+            confirmButton={ TextButton(enabled=valido,onClick={
+                parte=indice
+                vertice=if(num in elegido.vertices.indices) num else 0
+                cercano=seguir
+                limite=tol.numero()
+                manual=if (seguir || (pk.isBlank() && offset.numero()==0.0)) null
+                    else elegido.estaca(if(pk.isBlank()) elegido.acumuladas[vertice] else pk.numero(),offset.numero())
+                configurar=false
+            }) { Text("Aplicar") } },
+            dismissButton={ TextButton(onClick={ configurar=false }) { Text("Cancelar") } })
     }
 }
 

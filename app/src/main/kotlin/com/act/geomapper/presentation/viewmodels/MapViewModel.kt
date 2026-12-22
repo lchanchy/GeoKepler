@@ -1,6 +1,11 @@
 package com.act.geomapper.presentation.viewmodels
 
 import android.content.Context
+import com.act.geomapper.data.gnss.ReceptorGnss
+import com.act.geomapper.data.gnss.*
+import com.act.geomapper.data.settings.Topografia
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.CancellationException
 import android.content.SharedPreferences
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -23,16 +28,17 @@ data class MapUiState(
     val modoCaptura         : ModoCaptura    = ModoCaptura.NINGUNO,
     val puntosCapturados    : List<PuntoGps> = emptyList(),
     val entidadesWkt        : List<String>   = emptyList(),
+    val registro: String = "",
+    val progreso: String? = null,
     val wktResultado        : String?        = null,
     val areaHa              : Double         = 0.0,
     val azimut              : Float          = 0f,
+    val centroSolicitado: PuntoGps? = null,
     val centrarEnGps        : Boolean        = false,
     val zoomBounds          : ZoomBounds?    = null,
     val capturaRecuperada   : Int            = 0,
     val editingPredio       : Predio?        = null,
-    val navegacionDestino   : PuntoGps?      = null,
-    val replanteoDestinos   : List<Pair<String, PuntoGps>> = emptyList(),
-    val replanteoIndice     : Int            = 0,
+    val replanteoId: Long? = null,
     val error               : String?        = null,
     // Última posición conocida del mapa — se restaura al recrear MapScreen
     val lastMapLat          : Double         = 4.6097,
@@ -43,7 +49,10 @@ data class MapUiState(
 class MapViewModel(
     private val gpsService     : GpsService,
     private val geometryService: GeometryService,
-    context                    : Context          // ponytail: Application context para SharedPrefs
+    context: Context,
+    private val receptor: ReceptorGnss,
+    private val celular: () -> com.act.geomapper.data.gps.OpcionesGps = { com.act.geomapper.data.gps.OpcionesGps() },
+    private val opciones: () -> Topografia = { Topografia() }
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MapUiState())
@@ -53,6 +62,7 @@ class MapViewModel(
     private val prefs: SharedPreferences =
         context.getSharedPreferences("capture_state", Context.MODE_PRIVATE)
 
+    private var medicion: Job? = null
     private var gpsJob: Job? = null
 
     init {
@@ -75,7 +85,7 @@ class MapViewModel(
     fun detenerGps() { gpsJob?.cancel(); gpsJob = null }
 
     fun centrarEnUbicacion() = _uiState.update { it.copy(centrarEnGps = true) }
-    fun centradoConsumido()  = _uiState.update { it.copy(centrarEnGps = false) }
+    fun centradoConsumido()  = _uiState.update { it.copy(centrarEnGps = false, centroSolicitado = null) }
 
     fun guardarPosicion(lat: Double, lon: Double, zoom: Double) =
         _uiState.update { it.copy(lastMapLat = lat, lastMapLon = lon, lastMapZoom = zoom) }
@@ -86,7 +96,7 @@ class MapViewModel(
 
     fun centrarEnCoordenada(lat: Double, lon: Double) {
         _uiState.update { it.copy(
-            estadoGps    = it.estadoGps.copy(puntoActual = PuntoGps(lat, lon)),
+            centroSolicitado = PuntoGps(lat, lon),
             centrarEnGps = true
         ) }
     }
@@ -96,6 +106,7 @@ class MapViewModel(
     // ── Captura ──────────────────────────────────────────────────────────────
 
     fun iniciarCaptura(modo: ModoCaptura) {
+        medicion?.cancel()
         _uiState.update { it.copy(
             modoCaptura      = modo,
             puntosCapturados = emptyList(),
@@ -105,22 +116,106 @@ class MapViewModel(
         guardarCapturaEnCurso()
     }
 
-    fun capturarPuntoGps() {
-        val punto = _uiState.value.estadoGps.puntoActual ?: run {
-            _uiState.update { it.copy(error = "Esperando señal GPS…") }
+    fun cancelarMedicion() { medicion?.cancel() }
+
+    private fun medirCelular() {
+        val config = celular()
+        val inicio = System.currentTimeMillis()
+        val actual = gpsService.estado.value.puntoActual
+        if (config.segundos == 0) {
+            if (actual == null || !config.acepta(actual,inicio)) {
+                _uiState.update { it.copy(error="Espera una lectura GPS reciente de hasta ${config.limite} m.") }
+            } else capturarPuntoManual(config.resultado(listOf(actual),inicio,inicio))
             return
         }
-        capturarPuntoManual(punto)
+        medicion = viewModelScope.launch {
+            val puntos = mutableListOf<PuntoGps>()
+            val reloj = android.os.SystemClock.elapsedRealtime()
+            try {
+                _uiState.update { it.copy(error=null) }
+                while (true) {
+                    require(!receptor.seleccionado) { "Cambió el receptor. Repite la captura." }
+                    val transcurrido = android.os.SystemClock.elapsedRealtime() - reloj
+                    val p = gpsService.estado.value.puntoActual
+                    if (p != null && p.timestamp >= inicio && p.timestamp > (puntos.lastOrNull()?.timestamp ?: 0L)
+                        && config.acepta(p,System.currentTimeMillis())) puntos.add(p)
+                    val quedan = config.segundos*1000L - transcurrido
+                    if (quedan <= 0) break
+                    _uiState.update { it.copy(progreso="GPS · ${(quedan+999)/1000} s · ${puntos.size} lecturas") }
+                    kotlinx.coroutines.delay(minOf(250L,quedan))
+                }
+                val resultado = config.resultado(puntos,inicio,System.currentTimeMillis())
+                medicion = null
+                agregar(resultado)
+            } catch (e: IllegalArgumentException) {
+                _uiState.update { it.copy(error=e.message) }
+            } finally { _uiState.update { it.copy(progreso=null) } }
+        }
+    }
+
+    fun capturarPuntoGps() {
+        if (medicion?.isActive == true) return
+        val t = opciones()
+        if (!receptor.seleccionado) {
+            if (t.soloFijo || t.maxH > 0 || t.maxV > 0 || t.muestras > 1 || t.baston + t.antena > 0)
+                _uiState.update { it.copy(error = "Conecta un receptor GNSS para esta configuración") }
+            else medirCelular()
+            return
+        }
+        val sesion = receptor.sesionActual
+        fun validar(f: GnssFix?): GnssFix {
+            require(f != null && receptor.conectado && receptor.sesionActual === sesion) {
+                "Sin posición GNSS externa válida. Espera señal o desconecta el receptor."
+            }
+            f.validar(t)
+            return f
+        }
+        val inicio = try { validar(receptor.fixActual.value) } catch (e: IllegalArgumentException) {
+            _uiState.update { it.copy(error = e.message) }
+            return
+        }
+        if (t.muestras == 1) {
+            runCatching { listOf(inicio).promediar(t) }.onSuccess(::capturarPuntoManual)
+                .onFailure { _uiState.update { estado -> estado.copy(error = "Revisa la zona EPSG seleccionada") } }
+            return
+        }
+        medicion = viewModelScope.launch {
+            try {
+                val lista = mutableListOf<GnssFix>()
+                val punto = withTimeoutOrNull(3500L * t.muestras) {
+                    receptor.fixActual.map { validar(it) }.distinctUntilChangedBy { it.gga.split(',')[1] }
+                        .take(t.muestras).collect { lectura ->
+                            lista.add(lectura)
+                            _uiState.update { it.copy(progreso = "GNSS ${lista.size}/${t.muestras}", error=null) }
+                        }
+                    lista.promediar(t)
+                }
+                requireNotNull(punto) { "No llegaron suficientes épocas GNSS distintas" }
+                validar(receptor.fixActual.value)
+                medicion = null
+                agregar(punto)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = e.message ?: "No se pudo medir") }
+            } finally { _uiState.update { it.copy(progreso=null) } }
+        }
     }
 
     fun capturarPuntoManual(punto: PuntoGps) {
+        if (medicion?.isActive == true) return
+        agregar(punto)
+    }
+
+    private fun agregar(punto: PuntoGps) {
         if (_uiState.value.modoCaptura == ModoCaptura.NINGUNO) return
-        _uiState.update { s -> s.copy(puntosCapturados = s.puntosCapturados + punto) }
+        _uiState.update { s -> s.copy(puntosCapturados = s.puntosCapturados + punto, error=null) }
         guardarCapturaEnCurso()   // persistir inmediatamente
         if (_uiState.value.modoCaptura == ModoCaptura.PUNTO) finalizarCaptura()
     }
 
     fun finalizarCaptura() {
+        if (medicion?.isActive == true) return
         val state  = _uiState.value
         val puntos = state.puntosCapturados
         runCatching {
@@ -144,6 +239,9 @@ class MapViewModel(
         }.onSuccess { (wkt, area) ->
             _uiState.update { s ->
                 s.copy(
+                    registro = puntos.mapIndexedNotNull { i,p ->
+                        p.registro.takeIf { it.isNotBlank() }?.let { "V${i+1} $it" }
+                    }.joinToString("\n"),
                     wktResultado     = wkt,
                     areaHa           = area,
                     modoCaptura      = ModoCaptura.NINGUNO,
@@ -158,12 +256,14 @@ class MapViewModel(
     }
 
     fun cancelarCaptura() {
+        medicion?.cancel()
         _uiState.update { it.copy(modoCaptura = ModoCaptura.NINGUNO, puntosCapturados = emptyList()) }
         limpiarCapturaGuardada()
     }
 
     // ponytail: borra el último punto en curso sin cancelar la captura completa
     fun undoUltimoPunto() {
+        if (medicion?.isActive == true) { cancelarMedicion(); return }
         val puntos = _uiState.value.puntosCapturados
         if (puntos.isEmpty()) return
         _uiState.update { it.copy(puntosCapturados = puntos.dropLast(1)) }
@@ -193,67 +293,15 @@ class MapViewModel(
     }
 
     // ── Navegación a punto ────────────────────────────────────────────────────
-    fun iniciarNavegacion(lat: Double, lon: Double) {
-        _uiState.update { it.copy(navegacionDestino = PuntoGps(lat, lon)) }
-    }
-
-    fun detenerNavegacion() {
-        _uiState.update { it.copy(
-            navegacionDestino = null,
-            replanteoDestinos = emptyList(),
-            replanteoIndice   = 0
-        ) }
-    }
-
-    // ── Replanteo: navega por lista de puntos ─────────────────────────────────
-    fun iniciarReplanteo(predios: List<Predio>) {
-        val destinos = predios
-            .filter { it.geometry.geometryType == "Point" }
-            .map { p -> Pair(p.nombre, PuntoGps(p.geometry.coordinate.y, p.geometry.coordinate.x)) }
-        if (destinos.isEmpty()) return
-        _uiState.update { it.copy(
-            replanteoDestinos = destinos,
-            replanteoIndice   = 0,
-            navegacionDestino = destinos[0].second
-        ) }
-    }
-
-    fun replanteoSiguiente() {
-        val st = _uiState.value
-        if (st.replanteoDestinos.isEmpty()) return
-        val nuevo = (st.replanteoIndice + 1) % st.replanteoDestinos.size
-        _uiState.update { it.copy(
-            replanteoIndice   = nuevo,
-            navegacionDestino = st.replanteoDestinos[nuevo].second
-        ) }
-    }
-
-    fun replanteoAnterior() {
-        val st = _uiState.value
-        if (st.replanteoDestinos.isEmpty()) return
-        val n    = st.replanteoDestinos.size
-        val nuevo = (st.replanteoIndice - 1 + n) % n
-        _uiState.update { it.copy(
-            replanteoIndice   = nuevo,
-            navegacionDestino = st.replanteoDestinos[nuevo].second
-        ) }
-    }
-
-    fun replanteoSeleccionar(indice: Int) {
-        val st = _uiState.value
-        if (indice !in st.replanteoDestinos.indices) return
-        _uiState.update { it.copy(
-            replanteoIndice   = indice,
-            navegacionDestino = st.replanteoDestinos[indice].second
-        ) }
-    }
+    fun iniciarReplanteo(predio: Predio) = _uiState.update { it.copy(replanteoId = predio.id) }
+    fun detenerNavegacion() = _uiState.update { it.copy(replanteoId = null) }
 
     // ── Persistencia de captura en curso ──────────────────────────────────────
 
     private fun guardarCapturaEnCurso() {
         val state  = _uiState.value
         val puntos = state.puntosCapturados
-            .joinToString(";") { "${it.latitud},${it.longitud}" }
+            .joinToString(";") { "${it.latitud},${it.longitud},${android.util.Base64.encodeToString(it.registro.toByteArray(),android.util.Base64.NO_WRAP)}" }
         // ponytail: commit() síncrono intencional — necesitamos que persista ANTES
         // de que el proceso pueda morir por una llamada entrante
         prefs.edit()
@@ -283,10 +331,10 @@ class MapViewModel(
 
         val puntos = puntosStr.split(";").mapNotNull { par ->
             val coords = par.split(",")
-            if (coords.size == 2) {
+            if (coords.size in 2..3) {
                 val lat = coords[0].toDoubleOrNull()
                 val lon = coords[1].toDoubleOrNull()
-                if (lat != null && lon != null) PuntoGps(lat, lon) else null
+                if (lat != null && lon != null) PuntoGps(lat, lon, registro = String(android.util.Base64.decode(coords.getOrNull(2).orEmpty(),android.util.Base64.NO_WRAP))) else null
             } else null
         }
 

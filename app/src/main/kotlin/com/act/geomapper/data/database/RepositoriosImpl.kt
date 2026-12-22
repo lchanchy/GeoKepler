@@ -43,9 +43,16 @@ class ProyectoRepositoryImpl(private val dao: ProyectoDao) : ProyectoRepository 
 }
 
 class PredioRepositoryImpl(private val dao: PredioDao) : PredioRepository {
+    override suspend fun reemplazarPoligono(base: Predio, partes: List<Predio>) =
+        dao.reemplazarPoligono(base.id, base.proyectoId, base.toEntity().geometryWKT, partes.map { it.toEntity() })
+    override suspend fun mover(id: Long, origen: Long, destino: Long) {
+        require(origen != destino)
+        check(dao.mover(id, origen, destino) == 1) { "La entidad ya no pertenece al proyecto de origen." }
+    }
 
-    private val wktReader = WKTReader()
-    private val wktWriter = WKTWriter()
+    override suspend fun insertarLote(entidades: List<Predio>) =
+        dao.insertarLote(entidades.map { it.toEntity() })
+
 
     override fun observarTodos(): Flow<List<Predio>> =
         dao.observarTodos().map { list -> list.map { it.toDomain() } }
@@ -68,14 +75,14 @@ class PredioRepositoryImpl(private val dao: PredioDao) : PredioRepository {
 
     private fun PredioEntity.toDomain() = Predio(
         id = id, proyectoId = proyectoId, nombre = nombre,
-        propietario = propietario, geometry = wktReader.read(geometryWKT),
+        propietario = propietario, geometry = WKTReader().read(geometryWKT),
         area = area, perimetro = perimetro,
         tipo = tipo.toDomain(), observaciones = observaciones
     )
 
     private fun Predio.toEntity() = PredioEntity(
         id = id, proyectoId = proyectoId, nombre = nombre,
-        propietario = propietario, geometryWKT = wktWriter.write(geometry),
+        propietario = propietario, geometryWKT = WKTWriter().write(geometry),
         area = area, perimetro = perimetro,
         tipo = tipo.toDb(), observaciones = observaciones
     )

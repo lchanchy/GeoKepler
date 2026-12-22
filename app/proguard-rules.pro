@@ -1,5 +1,9 @@
 # ── JTS Topology Suite ───────────────────────────────────────────────────────
 -keep class org.locationtech.jts.** { *; }
+# Proj4J construye las proyecciones por reflexión.
+-keep class org.locationtech.proj4j.proj.** { public <init>(); }
+# PDFBox solo lee metadatos. Android PdfRenderer dibuja las páginas.
+-dontwarn com.gemalto.jp2.JP2Decoder
 -dontwarn org.locationtech.jts.**
 
 # ── Room ─────────────────────────────────────────────────────────────────────

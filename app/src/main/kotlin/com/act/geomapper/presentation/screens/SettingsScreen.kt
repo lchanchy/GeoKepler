@@ -91,6 +91,26 @@ fun SettingsScreen(
                 )
             }
 
+            SettingsSection(Icons.Default.MyLocation, "GPS del celular") {
+                val gps = settings.celular
+                Text("Tiempo de captura por punto o vértice",color=Color.White)
+                listOf(listOf(0,15,30),listOf(60,120)).forEach { fila ->
+                    SettingsChipGroup(fila.map { (if(it==0) "Inmediata" else "$it s") to it },
+                        gps.segundos) { vm.setCelular(gps.copy(segundos=it)) }
+                }
+                Text("Error horizontal máximo admitido",color=Color.White)
+                listOf(listOf(3,5,10),listOf(20,50)).forEach { fila ->
+                    SettingsChipGroup(fila.map { "$it m" to it },gps.limite) {
+                        vm.setCelular(gps.copy(limite=it))
+                    }
+                }
+                Text("Durante el promedio, permanece quieto. Se descartan lecturas antiguas, imprecisas o alejadas del grupo. Si faltan datos, no se guarda el punto.",color=Color.LightGray)
+            }
+
+            SettingsSection(Icons.Default.SatelliteAlt, "Topografía y coordenadas") {
+                key(settings.topografia) { OpcionesCampo(settings.topografia) { vm.setTopografia(it) } }
+            }
+
             // ── Formato de coordenadas ───────────────────────────────────
             SettingsSection(Icons.Default.GpsFixed, s.coordenadasLabel) {
                 SettingsChipGroup(
@@ -195,5 +215,34 @@ private fun <T> SettingsChipGroup(
                 } else null
             )
         }
+    }
+}
+
+@Composable
+private fun OpcionesCampo(actual: Topografia, guardar: (Topografia) -> Unit) {
+    val valores = remember { actual.serializar().split('|').toMutableStateList() }
+    val config = runCatching { Topografia.leer(valores.joinToString("|")) }.getOrNull()
+    val titulos = listOf("EPSG del mapa y entrada manual","Lecturas por punto (1–120)",
+        "Bastón (0–20 m)","Desfase vertical de antena (0–5 m)","Solo RTK fijo en captura GPS",
+        "Error horizontal máximo (m)","Error vertical máximo (m)")
+    titulos.forEachIndexed { i, titulo ->
+        val ayuda = when(i) {
+            0 -> "4326 WGS84 · 9377 Origen Nacional · 3114 a 3118 Gauss-Krüger · UTM 32601–32660 norte y 32701–32760 sur"
+            1 -> remember(config?.epsg) { config?.let { Proyeccion(it.epsg).nombre } }
+            2 -> "Se restan ambas alturas de la cota GGA. Usa cero si el receptor ya las descuenta."
+            5 -> "Tolerancias por lectura (0–100 m). Cero desactiva el filtro. Con filtro activo se requiere GST."
+            else -> null
+        }
+        if (ayuda!=null) Text(ayuda,color=Color.LightGray)
+        if (i==4) Row(verticalAlignment=Alignment.CenterVertically) {
+            Switch(valores[i].toBoolean(),{ valores[i]=it.toString() })
+            Text("  $titulo", color=Color.White)
+        } else OutlinedTextField(valores[i], { if ('|' !in it) valores[i]=it.replace(',','.') },
+            label={ Text(titulo) }, singleLine=true, modifier=Modifier.fillMaxWidth(),
+            colors=OutlinedTextFieldDefaults.colors(focusedTextColor=Color.White, unfocusedTextColor=Color.White,
+                unfocusedLabelColor=Color.LightGray,focusedLabelColor=Color.White))
+    }
+    Button(enabled=config!=null && config!=actual,onClick={ config?.let(guardar) }) {
+        Text(when(config) { null -> "Revisa los valores"; actual -> "Configuración guardada"; else -> "Guardar configuración" })
     }
 }

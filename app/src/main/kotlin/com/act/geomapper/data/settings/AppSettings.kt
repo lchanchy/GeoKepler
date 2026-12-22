@@ -1,6 +1,7 @@
 package com.act.geomapper.data.settings
 
 import android.content.Context
+import com.act.geomapper.data.gps.OpcionesGps
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
@@ -18,6 +19,8 @@ data class AppSettings(
     val areaUnit         : AreaUnit     = AreaUnit.HECTARES,
     val language         : AppLanguage  = AppLanguage.SPANISH,
     val darkMode         : Boolean      = false,
+    val celular: OpcionesGps = OpcionesGps(),
+    val topografia: Topografia = Topografia(),
     val coordFormat      : CoordFormat  = CoordFormat.DECIMAL,
     val rellenoPoligonos : Boolean      = true   // toggle desde ImportSheet
 )
@@ -59,6 +62,9 @@ class SettingsRepository(private val context: Context) {
         val AREA_UNIT          = stringPreferencesKey("area_unit")
         val LANGUAGE           = stringPreferencesKey("language")
         val DARK_MODE          = booleanPreferencesKey("dark_mode")
+        val DURACION = intPreferencesKey("gps_segundos")
+        val LIMITE = intPreferencesKey("gps_limite")
+        val TOPO = stringPreferencesKey("topografia")
         val COORD_FORMAT       = stringPreferencesKey("coord_format")
         val RELLENO_POLIGONOS  = booleanPreferencesKey("relleno_poligonos")
     }
@@ -77,6 +83,8 @@ class SettingsRepository(private val context: Context) {
                     ?.let { runCatching { AppLanguage.valueOf(it) }.getOrDefault(AppLanguage.SPANISH) }
                     ?: AppLanguage.SPANISH,
                 darkMode         = prefs[Keys.DARK_MODE] ?: false,
+                celular = OpcionesGps(prefs[Keys.DURACION] ?: 0, prefs[Keys.LIMITE] ?: 10),
+                topografia = prefs[Keys.TOPO]?.let { Topografia.leer(it) } ?: Topografia(),
                 coordFormat      = prefs[Keys.COORD_FORMAT]
                     ?.let { runCatching { CoordFormat.valueOf(it) }.getOrDefault(CoordFormat.DECIMAL) }
                     ?: CoordFormat.DECIMAL,
@@ -99,6 +107,15 @@ class SettingsRepository(private val context: Context) {
     suspend fun setDarkMode(dark: Boolean) {
         context.dataStore.edit { it[Keys.DARK_MODE] = dark }
     }
+
+    suspend fun setCelular(gps: OpcionesGps) {
+        context.dataStore.edit {
+            it[Keys.DURACION] = gps.segundos
+            it[Keys.LIMITE] = gps.limite
+        }
+    }
+
+    suspend fun setTopografia(t: Topografia) { context.dataStore.edit { it[Keys.TOPO] = t.serializar() } }
 
     suspend fun setCoordFormat(fmt: CoordFormat) {
         context.dataStore.edit { it[Keys.COORD_FORMAT] = fmt.name }

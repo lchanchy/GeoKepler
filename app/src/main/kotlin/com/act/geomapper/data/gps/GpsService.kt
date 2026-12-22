@@ -25,6 +25,9 @@ class GpsService(context: Context) {
     @SuppressLint("MissingPermission")
     fun iniciar(): Flow<PuntoGps> = callbackFlow {
         val listener = LocationListener { location ->
+            val edad = android.os.SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos
+            if (!location.hasAccuracy() || !location.accuracy.isFinite() || location.accuracy <= 0 ||
+                edad !in 0L..3_000_000_000L) return@LocationListener
             val punto = location.toPuntoGps()
             _estado.value = _estado.value.copy(
                 activo = true,
@@ -75,6 +78,6 @@ class GpsService(context: Context) {
 
     companion object {
         private const val MIN_TIEMPO_MS = 1000L
-        private const val MIN_DISTANCIA_M = 0.5f
+        private const val MIN_DISTANCIA_M = 0f
     }
 }

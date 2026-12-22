@@ -22,7 +22,19 @@ data class Predio(
     val perimetro: Double = 0.0,
     val tipo: TipoPredio = TipoPredio.RURAL,
     val observaciones: String = ""
-)
+) {
+    val tipoCapa: String get() = when (geometry.geometryType) {
+        "Point", "MultiPoint" -> "Point"
+        "LineString", "MultiLineString" -> "LineString"
+        else -> "Polygon"
+    }
+
+    fun partesMapa(): List<Geometry> = when (geometry) {
+        is org.locationtech.jts.geom.MultiPoint, is org.locationtech.jts.geom.MultiLineString ->
+            List(geometry.numGeometries) { geometry.getGeometryN(it) }
+        else -> listOf(geometry)
+    }
+}
 
 enum class TipoPredio { RURAL, URBANO, EXPANSION }
 
@@ -31,7 +43,8 @@ data class PuntoGps(
     val longitud: Double,
     val altitud: Double = 0.0,
     val precision: Float = 0f,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val registro: String = ""
 )
 
 data class EstadoGps(

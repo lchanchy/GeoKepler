@@ -1,0 +1,47 @@
+LICENCIA PROPIETARIA DE USO LIMITADO DE GEOKEPLER
+
+Copyright (c) 2026 Libardo Diaz / ACT. Todos los derechos reservados.
+
+El titular de los derechos de autor de GeoKepler (el "Licenciante") concede
+al destinatario autorizado una licencia limitada, personal, revocable, no
+exclusiva, no transferible y no sublicenciable para instalar y usar esta
+aplicacion unicamente con fines de evaluacion y prueba personal.
+
+Sin autorizacion previa y escrita del Licenciante, queda expresamente
+prohibido:
+
+1. Copiar, reproducir, compartir, redistribuir, retransmitir, vender,
+   arrendar, sublicenciar o poner la aplicacion a disposicion de terceros.
+2. Modificar, adaptar, traducir, alterar, crear obras derivadas, descompilar,
+   desensamblar, aplicar ingenieria inversa o eludir sus medidas de proteccion,
+   salvo en la medida estrictamente permitida por una norma imperativa.
+3. Reempaquetar o volver a firmar la aplicacion, cambiar su identificador,
+   nombre, marcas, avisos o elementos graficos, o presentar una copia como
+   producto propio.
+4. Publicar, cargar, listar o distribuir la aplicacion, o una version derivada,
+   en Google Play Store o en cualquier otra tienda, repositorio, sitio web o
+   plataforma de distribucion.
+5. Usar su codigo, estructura, recursos, marcas o apariencia para crear,
+   promover o distribuir un clon o una aplicacion sustancialmente similar.
+6. Eliminar, ocultar o modificar este aviso de licencia o cualquier aviso de
+   autoria, propiedad o procedencia.
+
+La aplicacion se licencia; no se vende. El Licenciante conserva todos los
+derechos, titulos e intereses sobre GeoKepler. Ningun derecho se concede por
+implicacion.
+
+La licencia termina automaticamente ante cualquier incumplimiento. Al
+terminar, el destinatario debe cesar el uso y eliminar todas las copias bajo
+su control.
+
+LA APLICACION SE PROPORCIONA "TAL CUAL", SIN GARANTIAS EXPRESAS O IMPLICITAS,
+EN LA MEDIDA MAXIMA PERMITIDA POR LA LEY. EL LICENCIANTE NO SERA RESPONSABLE
+POR DANOS INDIRECTOS, INCIDENTALES, ESPECIALES O CONSECUENCIALES DERIVADOS DE
+SU USO.
+
+Las licencias de componentes de terceros conservan sus propios terminos y no
+quedan sustituidas por esta licencia.
+
+La instalacion o el uso de la aplicacion implica la aceptacion de estos
+terminos. Cualquier permiso adicional debe constar por escrito y ser otorgado
+por el Licenciante.

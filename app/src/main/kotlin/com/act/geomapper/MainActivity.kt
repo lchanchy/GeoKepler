@@ -46,19 +46,10 @@ import com.act.geomapper.presentation.screens.*
 import com.act.geomapper.presentation.viewmodels.*
 import com.act.geomapper.security.RootDetector
 import com.act.geomapper.data.gnss.BtGnssEstado
-import com.act.geomapper.data.gnss.GnssBluetoothService
 import com.act.geomapper.data.gnss.GnssLoggerService
-import com.act.geomapper.data.gnss.GnssWifiService
-import com.act.geomapper.data.gnss.IGnssDevice
 import com.act.geomapper.data.gnss.NtripClient
 import com.act.geomapper.data.gnss.WifiGnssEstado
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.merge
+import com.act.geomapper.data.gnss.ReceptorGnss
 import kotlinx.coroutines.launch
 import com.act.geomapper.ui.theme.GeoMapperTheme
 
@@ -67,31 +58,9 @@ class MainActivity : ComponentActivity() {
     // ── Dependencias manuales (YAGNI — sin Hilt) ─────────────────────────────
     private val db                   by lazy { AppDatabase.getInstance(this) }
     private val gpsService           by lazy { GpsService(this) }
-    private val gnssBluetoothService by lazy { GnssBluetoothService(this) }
-    private val gnssWifiService      by lazy { GnssWifiService() }
-
-    // Flujos fusionados: NMEA y fix de BT o WiFi, el que esté activo
-    private val _gnssLineaMerged = MutableSharedFlow<String>(
-        extraBufferCapacity = 4096, onBufferOverflow = BufferOverflow.DROP_OLDEST
-    )
-    private val _gnssFixMerged = MutableStateFlow<com.act.geomapper.data.gnss.GnssFix?>(null)
-
-    // Mediador IGnssDevice: NtripClient lo usa para GGA y para enviar RTCM
-    private val gnssMediator by lazy {
-        object : IGnssDevice {
-            override val lineaRaw  = _gnssLineaMerged.asSharedFlow()
-            override val fixActual = _gnssFixMerged.asStateFlow()
-            override fun enviarDatos(data: ByteArray) {
-                if (gnssBluetoothService.estado.value is BtGnssEstado.Conectado)
-                    gnssBluetoothService.enviarDatos(data)
-                else if (gnssWifiService.estado.value is WifiGnssEstado.Conectado)
-                    gnssWifiService.enviarDatos(data)
-            }
-        }
-    }
-
-    private val ntripClient       by lazy { NtripClient(gnssMediator) }
-    private val gnssLoggerService by lazy { GnssLoggerService(this, _gnssLineaMerged) }
+    private val receptor by lazy { ReceptorGnss(applicationContext) }
+    private val ntripClient by lazy { NtripClient(receptor) }
+    private val gnssLoggerService by lazy { GnssLoggerService(this, receptor.lineaRaw) }
     private val geometryService by lazy { GeometryService() }
     private val proyectoRepo    by lazy { ProyectoRepositoryImpl(db.proyectoDao()) }
     private val predioRepo      by lazy { PredioRepositoryImpl(db.predioDao()) }
@@ -104,10 +73,11 @@ class MainActivity : ComponentActivity() {
             EliminarProyectoUseCase(proyectoRepo)
         )
     }
-    private val mapViewModel by lazy { MapViewModel(gpsService, geometryService, applicationContext) }
+    private val mapViewModel by lazy { MapViewModel(gpsService, geometryService, applicationContext, receptor,
+        celular = { settingsViewModel.settings.value.celular }) { settingsViewModel.settings.value.topografia } }
     private val settingsViewModel by lazy { SettingsViewModel(settingsRepo) }
     private val parcelacionViewModel by lazy {
-        ParcelacionViewModel(geometryService, GuardarPredioUseCase(predioRepo), EliminarPredioUseCase(predioRepo))
+        ParcelacionViewModel(geometryService, GuardarPredioUseCase(predioRepo))
     }
     private val predioViewModel by lazy {
         PredioViewModel(
@@ -126,6 +96,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permisos ->
         if (permisos[Manifest.permission.ACCESS_FINE_LOCATION] == true) {
+            GeoKeplerService.iniciar(this)
             mapViewModel.iniciarGps()
         }
     }
@@ -145,21 +116,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         permisosLauncher.launch(permisos.toTypedArray())
-
-        // Iniciar ForegroundService para mantener GPS vivo en background
-        GeoKeplerService.iniciar(this)
-
-        // Fusionar NMEA y fix de BT + WiFi en un único flujo que usan el logger y NtripClient
-        lifecycleScope.launch {
-            merge(gnssBluetoothService.lineaRaw, gnssWifiService.lineaRaw)
-                .collect { _gnssLineaMerged.tryEmit(it) }
-        }
-        lifecycleScope.launch {
-            merge(
-                gnssBluetoothService.fixActual.filterNotNull(),
-                gnssWifiService.fixActual.filterNotNull()
-            ).collect { _gnssFixMerged.value = it }
-        }
 
         // SAF file picker para importar
         val safLauncher = registerForActivityResult(
@@ -206,9 +162,7 @@ class MainActivity : ComponentActivity() {
                     predioVM         = predioViewModel,
                     parcelacionVM    = parcelacionViewModel,
                     importVM         = importViewModel,
-                    gnssService      = gnssBluetoothService,
-                    gnssWifiService  = gnssWifiService,
-                    gnssFixMerged    = _gnssFixMerged.asStateFlow(),
+                    receptor = receptor,
                     ntrip            = ntripClient,
                     logger           = gnssLoggerService,
                     onAbrirPicker    = {
@@ -241,7 +195,8 @@ class MainActivity : ComponentActivity() {
         // Actualizar nombre del proyecto en la notificación del servicio
         val nombre = proyectoViewModel.uiState.value.proyectos
             .firstOrNull { it.id == proyId }?.nombre ?: ""
-        GeoKeplerService.iniciar(this, nombre)
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED)
+            GeoKeplerService.iniciar(this, nombre)
     }
 
     override fun onResume() {
@@ -251,7 +206,7 @@ class MainActivity : ComponentActivity() {
             .getLong("proyecto_activo_id", -1L)
         if (proyId != -1L) {
             proyectoViewModel.seleccionar(proyId)
-            predioViewModel.cargarPredios(proyId)
+
         }
     }
 
@@ -268,8 +223,7 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         gnssLoggerService.release()
         ntripClient.release()
-        gnssBluetoothService.release()
-        gnssWifiService.release()
+        receptor.release()
     }
 }
 
@@ -285,9 +239,7 @@ private fun AppRoot(
     predioVM        : PredioViewModel,
     parcelacionVM   : ParcelacionViewModel,
     importVM        : ImportViewModel,
-    gnssService     : com.act.geomapper.data.gnss.GnssBluetoothService,
-    gnssWifiService : com.act.geomapper.data.gnss.GnssWifiService,
-    gnssFixMerged   : kotlinx.coroutines.flow.StateFlow<com.act.geomapper.data.gnss.GnssFix?>,
+    receptor : ReceptorGnss,
     ntrip           : NtripClient,
     logger          : GnssLoggerService,
     onAbrirPicker   : () -> Unit
@@ -309,27 +261,22 @@ private fun AppRoot(
                 val proyState    by proyectoVM.uiState.collectAsStateWithLifecycle()
                 val settings     by settingsVM.settings.collectAsStateWithLifecycle()
                 val mapStateParc by mapVM.uiState.collectAsStateWithLifecycle()
-                val geoPdfParc        by importVM.geoPdfData.collectAsStateWithLifecycle()
-                val geoPdfVisibleParc by importVM.geoPdfVisible.collectAsStateWithLifecycle()
+                val rastersParc by importVM.rasters.collectAsStateWithLifecycle()
                 ParcelacionScreen(
                     vm            = parcelacionVM,
-                    poligonos     = predioState.predios,
-                    proyectoId    = proyState.proyectoSeleccionadoId ?: 1L,
+                    poligonos     = predioState.predios.filter { it.proyectoId == proyState.proyectoSeleccionadoId },
                     basemapActual = basemapActual,
                     predioInicial = predioParaParcelar,
                     estadoGps     = mapStateParc.estadoGps,
                     areaUnit      = settings.areaUnit,
                     distanceUnit  = settings.distanceUnit,
-                    geoPdfData    = geoPdfParc,
-                    geoPdfVisible = geoPdfVisibleParc,
+                    rasters = rastersParc,
                     onBack        = { pantalla = Pantalla.MAPA; predioParaParcelar = null }
                 )
             }
             Pantalla.MAPA          -> MapaApp(
                 proyectoVM, mapVM, settingsVM, predioVM, importVM, onAbrirPicker,
-                gnssService     = gnssService,
-                gnssWifiService = gnssWifiService,
-                gnssFixMerged   = gnssFixMerged,
+                receptor = receptor,
                 ntrip           = ntrip,
                 logger          = logger,
                 basemapActual   = basemapActual,
@@ -349,9 +296,7 @@ private fun MapaApp(
     predioVM        : PredioViewModel,
     importVM        : ImportViewModel,
     onAbrirPicker   : () -> Unit,
-    gnssService     : com.act.geomapper.data.gnss.GnssBluetoothService,
-    gnssWifiService : com.act.geomapper.data.gnss.GnssWifiService,
-    gnssFixMerged   : kotlinx.coroutines.flow.StateFlow<com.act.geomapper.data.gnss.GnssFix?>,
+    receptor : ReceptorGnss,
     ntrip           : NtripClient,
     logger          : GnssLoggerService,
     basemapActual   : com.act.geomapper.presentation.components.Basemap,
@@ -362,20 +307,21 @@ private fun MapaApp(
     val proyState     by proyectoVM.uiState.collectAsStateWithLifecycle()
     val mapState      by mapVM.uiState.collectAsStateWithLifecycle()
     val settings      by settingsVM.settings.collectAsStateWithLifecycle()
-    val predioState   by predioVM.uiState.collectAsStateWithLifecycle()
+    val datosCapas by predioVM.uiState.collectAsStateWithLifecycle()
+    val predioState = datosCapas.copy(predios = datosCapas.predios.filter { it.proyectoId == proyState.proyectoSeleccionadoId })
     val strings       = com.act.geomapper.ui.theme.LocalStrings.current
     val importState   by importVM.state.collectAsStateWithLifecycle()
-    val estadoBt          by gnssService.estado.collectAsStateWithLifecycle()
-    val dispositivosBt    by gnssService.dispositivosEmparejados.collectAsStateWithLifecycle()
-    val estadoWifiGnss    by gnssWifiService.estado.collectAsStateWithLifecycle()
-    val gnssFixActual: com.act.geomapper.data.gnss.GnssFix? by gnssFixMerged.collectAsStateWithLifecycle()
+    val mapViewContext = androidx.compose.ui.platform.LocalContext.current
+    val estadoBt          by receptor.bt.collectAsStateWithLifecycle()
+    val dispositivosBt    by receptor.bluetooth.dispositivosEmparejados.collectAsStateWithLifecycle()
+    val estadoWifiGnss    by receptor.wifi.collectAsStateWithLifecycle()
+    val gnssFixActual: com.act.geomapper.data.gnss.GnssFix? by receptor.fixActual.collectAsStateWithLifecycle()
     val estadoNtrip       by ntrip.estado.collectAsStateWithLifecycle()
     val bytesNtrip        by ntrip.bytesRecibidos.collectAsStateWithLifecycle()
     val velocidadNtrip    by ntrip.velocidadKbs.collectAsStateWithLifecycle()
     val estadoLogger      by logger.estado.collectAsStateWithLifecycle()
     val ultimoArchLogger  by logger.ultimoArchivo.collectAsStateWithLifecycle()
-    val geoPdfData        by importVM.geoPdfData.collectAsStateWithLifecycle()
-    val geoPdfVisible     by importVM.geoPdfVisible.collectAsStateWithLifecycle()
+    val rasters by importVM.rasters.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
 
     val proyectoActivo = proyState.proyectos.firstOrNull { it.id == proyState.proyectoSeleccionadoId }
@@ -387,6 +333,7 @@ private fun MapaApp(
     var mostrarCapas             by remember { mutableStateOf(false) }
     var entidadParaExportar      by remember { mutableStateOf<com.act.geomapper.domain.models.Predio?>(null) }
     var proyectoParaExportar     by remember { mutableStateOf<com.act.geomapper.domain.models.Proyecto?>(null) }
+    var prediosParaExportar      by remember { mutableStateOf<List<com.act.geomapper.domain.models.Predio>?>(null) }
     var mostrarImport    by remember { mutableStateOf(false) }
     var mostrarBasemap   by remember { mutableStateOf(false) }
     var dibujandoAreaDescarga by remember { mutableStateOf(false) }
@@ -394,51 +341,93 @@ private fun MapaApp(
     val appPrefs = remember { context.getSharedPreferences("app_state", android.content.Context.MODE_PRIVATE) }
     var descargasOffline by remember { mutableStateOf(com.act.geomapper.data.offline.cargarDescargasOffline(appPrefs)) }
 
-    // Capas siempre muestra TODAS las entidades — independiente del proyecto activo
-    LaunchedEffect(Unit) { predioVM.cargarTodos() }
+    // Cargar entidades del proyecto activo
+    LaunchedEffect(proyState.proyectoSeleccionadoId) {
+        proyState.proyectoSeleccionadoId?.let(predioVM::cargarPredios)
+    }
 
     // Int primitivo como clave estable: Compose GARANTIZA recomposición cuando cambia.
     // Esto fuerza que MapScreen redibuje el mapa al eliminar/añadir entidades.
     var mapRedrawVersion by remember { mutableIntStateOf(0) }
+    LaunchedEffect(predioState.predios, mapState.replanteoId) {
+        if (mapState.replanteoId != null && predioState.predios.none { it.id == mapState.replanteoId })
+            mapVM.detenerNavegacion()
+    }
     LaunchedEffect(predioState.predios) { mapRedrawVersion++ }
 
-    // Auto-guardar al finalizar captura. Usa proyectoSeleccionadoId como clave adicional:
-    // si cuando llega wktResultado aún no hay proyecto (race condition al arrancar),
-    // el efecto se re-ejecuta en cuanto el proyecto quede disponible.
-    LaunchedEffect(mapState.wktResultado, proyState.proyectoSeleccionadoId) {
-        val wkt = mapState.wktResultado ?: return@LaunchedEffect
-        // Fallback a proyecto 1 ("Sin proyecto") — siempre existe por DB callback
-        val pId = proyState.proyectoSeleccionadoId ?: 1L
-
-        // Nombre automático en el idioma activo
-        val tipoGeo = when {
-            wkt.startsWith("POINT")      -> "Point"
-            wkt.startsWith("LINESTRING") -> "LineString"
-            else                         -> "Polygon"
-        }
-        val tipoLabel = when (tipoGeo) {
-            "Point"      -> strings.punto
-            "LineString" -> strings.linea
-            else         -> strings.poligono
-        }
-        val conteo = predioState.predios.count { p ->
-            when (tipoGeo) {
-                "Point"      -> p.geometry.geometryType == "Point"
-                "LineString" -> p.geometry.geometryType == "LineString"
-                else         -> p.geometry.geometryType !in listOf("Point", "LineString")
-            }
-        }
-        val autoNombre = "$tipoLabel ${conteo + 1}"
-
-        predioVM.guardar(pId, autoNombre, geometryWKT = wkt)
-        // No llamar cargarPredios aquí — cargarTodos() es reactivo, Room emite solo
-        mapVM.limpiarResultado()
+    var mover by remember { mutableStateOf<com.act.geomapper.domain.models.Predio?>(null) }
+    var ocupado by remember { mutableStateOf(false) }
+    var descartar by remember { mutableStateOf(false) }
+    val acciones = rememberCoroutineScope()
+    val captura = mapState.wktResultado
+    val origen = mover
+    val importando = origen == null && captura == null && importState.preview.isNotEmpty()
+    val etiqueta = when {
+        captura == null -> ""
+        captura.startsWith("POINT") || captura.startsWith("MULTIPOINT") -> strings.punto
+        captura.startsWith("LINESTRING") || captura.startsWith("MULTILINESTRING") -> strings.linea
+        else -> strings.poligono
     }
-
-    // Preview de importación: confirmar automáticamente si hay proyecto activo
-    LaunchedEffect(importState.preview) {
-        if (importState.preview.isNotEmpty() && proyState.proyectoSeleccionadoId != null) {
-            importVM.confirmarImportacion(proyState.proyectoSeleccionadoId!!)
+    if (!proyState.cargando && (origen != null || captura != null || importando)) {
+        key(origen?.id, captura, importando) {
+            DestinoProyectoDialog(
+                titulo = when {
+                    origen != null -> "Mover ${origen.nombre}"
+                    importando -> "Importar ${importState.preview.size} entidades"
+                    else -> "Guardar · $etiqueta"
+                },
+                proyectos = proyState.proyectos.filter { it.id != origen?.proyectoId },
+                activo = proyectoActivo?.id,
+                ocupado = ocupado || importState.procesando,
+                onCancelar = {
+                    when {
+                        origen != null -> mover = null
+                        importando -> importVM.limpiar()
+                        else -> descartar = true
+                    }
+                },
+                onConfirmar = { destino ->
+                    if (!ocupado) {
+                        ocupado = true
+                        acciones.launch {
+                            try {
+                                when {
+                                    origen != null -> {
+                                        predioVM.mover(origen, destino.id)
+                                        mover = null
+                                    }
+                                    captura != null -> {
+                                        predioVM.guardarCaptura(destino.id, etiqueta, captura, mapState.registro)
+                                        mapVM.limpiarResultado()
+                                    }
+                                    else -> importVM.confirmarImportacion(destino.id)
+                                }
+                                if (origen == null) proyectoVM.seleccionar(destino.id)
+                                android.widget.Toast.makeText(context, "Guardado en ${destino.nombre} · #${destino.id}", android.widget.Toast.LENGTH_SHORT).show()
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                android.widget.Toast.makeText(context, "No se pudo guardar: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                            } finally {
+                                ocupado = false
+                            }
+                        }
+                    }
+                }
+            )
+        }
+    }
+    if (descartar) AlertDialog(
+        onDismissRequest = { descartar = false },
+        title = { Text("¿Descartar la captura sin guardarla?") },
+        confirmButton = { TextButton(onClick = { mapVM.limpiarResultado(); descartar = false }) { Text("Descartar") } },
+        dismissButton = { TextButton(onClick = { descartar = false }) { Text("Volver") } }
+    )
+    LaunchedEffect(proyState.error, predioState.error) {
+        (proyState.error ?: predioState.error)?.let {
+            android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show()
+            proyectoVM.limpiarError()
+            predioVM.limpiarError()
         }
     }
 
@@ -455,11 +444,9 @@ private fun MapaApp(
             predios          = predioState.predios,
             ocultos          = predioState.ocultos,
             redrawVersion    = mapRedrawVersion,
-            geoPdfData       = geoPdfData,
-            geoPdfVisible    = geoPdfVisible,
+            rasters = rasters,
             gnssFixMerged    = gnssFixActual,
-            btConectado      = estadoBt is com.act.geomapper.data.gnss.BtGnssEstado.Conectado,
-            wifiConectado    = estadoWifiGnss is com.act.geomapper.data.gnss.WifiGnssEstado.Conectado,
+            externoSeleccionado = estadoBt !is BtGnssEstado.Desconectado || estadoWifiGnss !is WifiGnssEstado.Desconectado,
             onGuardarEdicion         = { id, geom -> predioVM.actualizarGeometria(id, geom) },
             descargasOffline         = descargasOffline,
             dibujandoAreaDescarga    = dibujandoAreaDescarga,
@@ -475,6 +462,7 @@ private fun MapaApp(
         // Header card superior
         HeaderCard(
             estadoGps            = mapState.estadoGps,
+            calidadGnss          = gnssFixActual?.calidad,
             estadoBt             = estadoBt,
             estadoWifi           = estadoWifiGnss,
             estadoNtrip          = estadoNtrip,
@@ -483,11 +471,15 @@ private fun MapaApp(
             bytesRecibidosNtrip  = bytesNtrip,
             velocidadNtrip       = velocidadNtrip,
             dispositivosBt       = dispositivosBt,
-            onBuscarDispositivos = { gnssService.cargarEmparejados() },
-            onConectarBt         = { device -> gnssService.conectar(device) },
-            onDesconectarBt      = { gnssService.desconectar() },
-            onConectarWifi       = { ip, puerto -> gnssWifiService.conectar(ip, puerto) },
-            onDesconectarWifi    = { gnssWifiService.desconectar() },
+            onBuscarDispositivos = {
+                receptor.bluetooth.cargarEmparejados()?.let {
+                    android.widget.Toast.makeText(mapViewContext, it, android.widget.Toast.LENGTH_LONG).show()
+                }
+            },
+            onConectarBt         = { device -> ntrip.desconectar(); receptor.conectar(device) },
+            onDesconectarBt      = { ntrip.desconectar(); receptor.desconectar() },
+            onConectarWifi       = { ip, puerto -> ntrip.desconectar(); receptor.conectar(ip, puerto) },
+            onDesconectarWifi    = { ntrip.desconectar(); receptor.desconectar() },
             onConectarNtrip      = { cfg -> ntrip.conectar(cfg) },
             onDesconectarNtrip   = { ntrip.desconectar() },
             onIniciarGrabacion   = { logger.iniciarGrabacion() },
@@ -508,7 +500,7 @@ private fun MapaApp(
                     )
                 }
             },
-            proyectoNombre       = proyectoActivo?.nombre,
+            proyectoNombre       = proyectoActivo?.let { "${it.nombre} · #${it.id}" },
             onProyectos          = { mostrarListaProy = true },
             onCapas              = { mostrarCapas = true },
             onBase               = { mostrarBasemap = !mostrarBasemap },
@@ -620,36 +612,37 @@ private fun MapaApp(
         )
     }
 
+    var eliminarProyecto by remember { mutableStateOf<Long?>(null) }
+    proyState.proyectos.firstOrNull { it.id == eliminarProyecto }?.let { p ->
+        AlertDialog(onDismissRequest = { eliminarProyecto = null },
+            title = { Text("¿Eliminar ${p.nombre} · #${p.id}?") },
+            text = { Text("Se eliminarán también todos sus puntos, líneas y polígonos. Esta acción no se puede deshacer.") },
+            confirmButton = { TextButton(onClick = { proyectoVM.eliminar(p.id); eliminarProyecto = null }) { Text("Eliminar") } },
+            dismissButton = { TextButton(onClick = { eliminarProyecto = null }) { Text("Cancelar") } })
+    }
     if (mostrarListaProy) {
         ListaProyectosSheet(
-            proyectos        = proyState.proyectos.filter { it.id != 1L }, // ocultar "Sin proyecto"
+            proyectos        = proyState.proyectos,
             proyectoActivoId = proyState.proyectoSeleccionadoId,
-            onSeleccionar    = { proyectoVM.seleccionar(it) }, // cargarTodos() ya está activo
-            onEliminar       = proyectoVM::eliminar,
+            onSeleccionar    = proyectoVM::seleccionar,
+            onEliminar       = { eliminarProyecto = it },
             onExportar       = { proy -> proyectoParaExportar = proy },
-            onNuevo          = { mostrarNuevoProy = true },
+            onNuevo          = { mostrarListaProy = false; mostrarNuevoProy = true },
             onDismiss        = { mostrarListaProy = false }
         )
     }
 
     if (mostrarCapas) {
         LayersBottomSheet(
+            proyectoNombre      = proyectoActivo?.let { "${it.nombre} · #${it.id}" },
             predios             = predioState.predios,
             ocultos             = predioState.ocultos,
             areaUnit            = settings.areaUnit,
             distanceUnit        = settings.distanceUnit,
             onToggleVisibilidad = predioVM::toggleVisibilidad,
             onEliminar          = { id ->
-                // Si el punto eliminado es el destino de navegación, limpiar flecha
-                val destino = mapState.navegacionDestino
-                val predio  = predioState.predios.firstOrNull { it.id == id }
-                if (destino != null && predio?.geometry?.geometryType == "Point") {
-                    val lat = predio.geometry.coordinate.y
-                    val lon = predio.geometry.coordinate.x
-                    if (Math.abs(lat - destino.latitud) < 1e-6 && Math.abs(lon - destino.longitud) < 1e-6)
-                        mapVM.detenerNavegacion()
-                }
-                predioVM.eliminar(id)
+                if (mapState.replanteoId == id) mapVM.detenerNavegacion()
+                        predioVM.eliminar(id)
             },
             onRenombrar         = predioVM::renombrar,
             onCentrarEn         = { wkt ->
@@ -663,6 +656,7 @@ private fun MapaApp(
                 mostrarCapas = false
                 mapVM.iniciarEdicionGeometria(predio)
             },
+            onMover = { mover = it },
             onExportarEntidad   = { predio ->
                 entidadParaExportar = predio
                 mostrarCapas = false
@@ -674,19 +668,14 @@ private fun MapaApp(
             onEliminarTodos       = { predioState.predios.forEach { predioVM.eliminar(it.id) } },
             onToggleTodosVisibles = predioVM::toggleTodosVisibles,
             onEditarAtributos     = predioVM::actualizarAtributos,
-            onNavegar             = { lat, lon -> mapVM.iniciarNavegacion(lat, lon) },
-            geoPdfData            = geoPdfData,
-            geoPdfVisible         = geoPdfVisible,
-            onToggleGeoPdfVisible = { importVM.toggleGeoPdfVisible() },
-            onZoomGeoPdf          = {
-                geoPdfData?.let { pdf ->
-                    val lat = (pdf.norte + pdf.sur)  / 2
-                    val lon = (pdf.este  + pdf.oeste) / 2
-                    mapVM.centrarEnCoordenada(lat, lon)
-                }
+            onNavegar             = mapVM::iniciarReplanteo,
+            rasters = rasters,
+            onToggleGeoPdfVisible = importVM::toggleRaster,
+            onZoomGeoPdf = { pdf ->
+                mapVM.zoomAExtension(pdf.norte, pdf.sur, pdf.este, pdf.oeste)
                 mostrarCapas = false
             },
-            onEliminarGeoPdf      = { importVM.cerrarGeoPdf() },
+            onEliminarGeoPdf = importVM::closeRaster,
             descargasOffline           = descargasOffline,
             onEliminarDescarga         = { id ->
                 val nuevas = descargasOffline.filter { it.id != id }
@@ -711,19 +700,40 @@ private fun MapaApp(
     // Exportar entidad individual (desde Capas)
     entidadParaExportar?.let { predio ->
         ExportBottomSheet(
-            proyecto  = proyectoActivo?.copy(nombre = predio.nombre),
+            proyecto  = proyState.proyectos.firstOrNull { it.id == predio.proyectoId }?.copy(nombre = predio.nombre),
             predios   = listOf(predio),
             onDismiss = { entidadParaExportar = null }
         )
     }
 
-    // Exportar proyecto completo (desde Lista de Proyectos)
-    proyectoParaExportar?.let { proy ->
-        val prediosDelProyecto = predioState.predios.filter { it.proyectoId == proy.id }
+    // Consultar las entidades del proyecto solicitado aunque no sea el activo.
+    LaunchedEffect(proyectoParaExportar?.id) {
+        prediosParaExportar = null
+        proyectoParaExportar?.let { proy ->
+            try {
+                predioVM.observarParaExportar(proy.id).collect { lista ->
+                    prediosParaExportar = lista
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(context, "No se pudo cargar el proyecto: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                proyectoParaExportar = null
+            }
+        }
+    }
+
+    // Exportar proyecto completo (desde Lista de Proyectos).
+    val proyectoExportacion = proyectoParaExportar
+    val entidadesExportacion = prediosParaExportar
+    if (proyectoExportacion != null && entidadesExportacion != null) {
         ExportBottomSheet(
-            proyecto  = proy,
-            predios   = prediosDelProyecto,
-            onDismiss = { proyectoParaExportar = null }
+            proyecto  = proyectoExportacion,
+            predios   = entidadesExportacion,
+            onDismiss = {
+                proyectoParaExportar = null
+                prediosParaExportar = null
+            }
         )
     }
 
@@ -743,6 +753,7 @@ private fun MapaApp(
 
     if (mostrarCoordInput) {
         CoordInputDialog(
+            epsg = settings.topografia.epsg,
             coordFormat = settings.coordFormat,
             onDismiss   = { mostrarCoordInput = false },
             onConfirm   = { punto ->
@@ -752,14 +763,30 @@ private fun MapaApp(
         )
     }
 
+    importState.pdfUri?.let { uri ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { importVM.limpiar() },
+            title = { Text("Selecciona el mapa GeoPDF") },
+            text = {
+                androidx.compose.foundation.lazy.LazyColumn {
+                    items(importState.pdfOptions.size) { i ->
+                        val option = importState.pdfOptions[i]
+                        TextButton(onClick = { importVM.cargarGeoPdf(context, uri, option) }) { Text(option.label) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { importVM.limpiar() }) { Text("Cancelar") } }
+        )
+    }
+
     // Toast de importación completada
-    if (importState.guardadas > 0) {
+    if (importState.guardadas > 0 && importState.error == null && importState.preview.isEmpty()) {
         LaunchedEffect(importState.guardadas) {
             // Llevar el mapa a las entidades recién importadas para que sean visibles
             importState.bboxImportado?.let { b ->
                 mapVM.zoomAExtension(b.norte, b.sur, b.este, b.oeste)
             }
-            importVM.limpiar() // cargarTodos() reactivo — Room emite automáticamente
+            importVM.limpiar() // La consulta activa de Room emite automáticamente.
         }
     }
 }
